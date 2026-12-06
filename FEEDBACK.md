@@ -38,22 +38,32 @@
 
 ### What we used
 
-Uniswap v3 on Base Sepolia:
-- `NonfungiblePositionManager.createAndInitializePoolIfNecessary` and `mint` to open our pool at the Chainlink price.
-- `UniswapV3Factory.getPool` and `QuoterV2.quoteExactInputSingle` for discovery and quotes.
-- `SwapRouter02.exactInputSingle`, called by our policy adapter (`TradeGuard`) from the governed account, for every trade.
-
-We did not use v4 or the Trading API.
+- **Uniswap Trading API**: `POST /quote` then `POST /swap`, with `swapSource: "UNIVERSAL_ROUTER"`, `enforceExactIn: true` and the `x-agent-info` attribution header (`lib/desk/uniswap-api.ts`). Routine trades take the API's route.
+- **Universal Router 2.1** on Base Sepolia: our policy adapter `TradeGuard.swapRouted` pays the input into the router and calls `execute(commands, inputs, deadline)` in the same call, then checks the outcome.
+- **Uniswap v3** on Base Sepolia:
+  - `NonfungiblePositionManager.createAndInitializePoolIfNecessary` and `mint` open our pool at the Chainlink price.
+  - `UniswapV3Factory.getPool` and `QuoterV2.quoteExactInputSingle` handle discovery and quotes.
+  - `SwapRouter02.exactInputSingle` is the fallback route and the path for held trades. A held trade executes up to 24h after it is signed, longer than any API quote stays valid.
 
 ### What worked
 
-- The v3 deployments pages, also served as markdown, gave us every Base and Base Sepolia address in one read. `getPool`, a live quote, pool creation, liquidity and swaps from viem all worked on the first try.
+- **`swapSource: "UNIVERSAL_ROUTER"` solved our hardest problem.** A smart account that allowlists (target, selector) can't read a recipient packed inside Universal Router commands, so at first we avoided the router. With router-funded calldata our adapter doesn't need to decode anything:
+  - it transfers exactly `amountIn` to the router and runs the API's calldata in the same call;
+  - it reverts unless the router kept none of the input and the account's balance of the output token rose by at least a Chainlink-derived floor.
+  - A tampered or malicious route can only revert. Our `bad-route` attack proves it on-chain.
+  - The integration guide's "atomicity is on you" note describes this pattern exactly.
+- The v3 deployments pages are also served as markdown, and the API reference pages too (`.md` URLs), so an agent reads them in one fetch. `getPool`, a live quote, pool creation, liquidity and swaps from viem all worked on the first try.
 - The warning not to assume identical addresses across chains is clear and sits where it matters.
 
 ### Friction
 
-1. **The hardest part of an agentic app on Uniswap is putting the swap behind on-chain policy.** The docs name UniversalRouter as the preferred entrypoint, but its recipient and amounts sit inside packed command bytes. A smart account that allowlists (target, selector) can't tell a normal swap from one that pays an attacker. We chose SwapRouter02 because its typed params let our adapter pin `recipient` to the account and check `amountOutMinimum` against an oracle.
-   - **Ask:** a reference "guarded swap" for smart accounts and agents, either a Solidity decoder for UniversalRouter commands or a recipient-locked entrypoint.
-   - **Ask:** an explicit support status for SwapRouter02 in contract-to-contract integrations.
-2. **Testnet liquidity can't be used by oracle-bounded agents.** The existing Base Sepolia USDC/WETH v3 pools priced ETH at $3,260–$4,020 (fee tiers 100, 500, 3000 and 10000) while Chainlink ETH/USD on the same chain read $1,304. Any agent that checks slippage against an oracle cannot trade there. We deployed our own pool at the oracle price and run a keeper that moves it back.
+1. **Universal Router 2.1 changed the V3_SWAP_EXACT_IN input, and the failure depends on the amount.** The input gained a sixth field, `uint256[] minHopPriceX36`. We encoded the five-field layout used in older examples:
+   - with `amountIn = CONTRACT_BALANCE` (`1 << 255`) it worked, because `toUint256Array(5)` misread the path length as an offset that landed on zero bytes;
+   - with an exact amount, the same misread hit nonzero bytes and reverted with `SliceOutOfBounds()`.
+
+   Our fork tests caught it. A hand-built route that works in testing can still break in production.
+   - **Ask:** call out the 2.1 input layouts in the docs and the SDK changelog, and reject inputs shorter than the full layout with a named error.
+2. **A key for every call, and no sandbox.** Testnet quotes go through the production endpoints and need a key. An agent can't try the API before a person signs up.
+   - **Ask:** a key-less, rate-limited testnet quote tier.
+3. **Testnet liquidity can't be used by oracle-bounded agents.** The existing Base Sepolia USDC/WETH v3 pools priced ETH at $3,260–$4,020 (fee tiers 100, 500, 3000 and 10000) while Chainlink ETH/USD on the same chain read $1,304. Any agent that checks slippage against an oracle can't trade there, so we deployed our own pool at the oracle price and run a keeper that moves it back.
    - **Ask:** an arbitraged reference pool per testnet, or a documented price-sync helper for hackathon pools.

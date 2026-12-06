@@ -22,7 +22,8 @@ Run everything from the repo root with `npm run desk -- <command>`. Add `--netwo
 3. `npm run contracts:build` (Foundry), then `npm run desk -- setup`. Setup is idempotent: if it stops, re-run it and it resumes. It ends by handing the owner role to the owner PQGate and recovery to the recovery PQGate, and checks on-chain that the funder holds no role.
 4. `npm run desk -- status`. Share the account and bloxchain.app links it prints, and that owner, recovery and both broadcasters are ML-DSA-44 gates. The account address (or the funder wallet) also works in the lookup on the klook site.
 5. Tell the user the recovery key belongs offline: it can veto any held trade or withdrawal and take over ownership after the time lock.
-5. Optional: for fomo social signals, the user creates a free key at https://fomoapi.io/dashboard and adds `FOMO_API_KEY=<key>` to `.env.desk` themselves.
+6. Optional: for fomo social signals, the user creates a free key at https://fomoapi.io/dashboard and adds `FOMO_API_KEY=<key>` to `.env.desk` themselves.
+7. Optional: for Uniswap API routing, the user creates a free key at https://developers.uniswap.org/dashboard and adds `UNISWAP_API_KEY=<key>` to `.env.desk` themselves. `status` shows which routing is active.
 
 ## Trading cycle (at most one trade per cycle)
 
@@ -32,7 +33,9 @@ Run everything from the repo root with `npm run desk -- <command>`. Add `--netwo
 4. If `pool.deviationPct` is beyond ±1%, run `npm run desk -- sync-price` (testnet stand-in for arbitrage) and read signals again.
 5. Decide with the playbook below. Doing nothing is the default.
 6. Act: `npm run desk -- trade --side buy|sell --usd <amount> --thesis "<signals -> decision>" --sources "<url>,<url>"`.
-7. Report the decision, the evidence with links, the explorer link, the record status (`COMPLETED`, `FAILED`, or a held request id) and the remaining budget.
+   - With `UNISWAP_API_KEY` set, a routine trade takes the Uniswap API's route through the Universal Router; TradeGuard funds the router and checks on-chain that the account received at least the oracle floor. If the API cannot route, the CLI says so and trades through SwapRouter02 instead.
+   - `--route direct` forces SwapRouter02; `--route local` builds a one-hop Universal Router route without the API.
+7. Report the decision, the evidence with links, the route the CLI printed, the explorer link, the record status (`COMPLETED`, `FAILED`, or a held request id) and the remaining budget.
 
 ## Internet signals
 
@@ -88,13 +91,14 @@ If the user wants the desk to trade on a schedule, propose a loop they approve, 
 
 ## Guardrail demo
 
-`npm run desk -- attack all` lands six attacks on-chain and shows how each is rejected:
+`npm run desk -- attack all` lands seven attacks on-chain and shows how each is rejected:
 
 | Attack | Rejected by |
 |---|---|
 | `agent-direct`: agent submits its own signed swap, skipping the sentinel and the gates | Account: the agent is not a broadcaster (`NoPermission`) |
 | `drain`: injected agent signs `transfer(attacker, all)`, sentinel assumed compromised | Account: the agent's role has no grant for `transfer` (`NoPermission`) |
 | `oversize`: a swap at 10x the routine cap, sentinel assumed compromised | TradeGuard `TradeTooLarge`; the request is recorded as `FAILED` |
+| `bad-route`: a poisoned Universal Router route (a tampered API response) pays the output to the attacker, sentinel assumed compromised | TradeGuard `InsufficientOutput`: the account received nothing; recorded as `FAILED` |
 | `forged-pq`: the agent's ECDSA key plus a different ML-DSA-44 key | Sentinel PQGate `BadSignature` |
 | `funder-takeover`: the funder's ECDSA key (it owned the account during setup) asks for a withdrawal | Account: the funder holds no role |
 | `forged-owner`: every ECDSA key assumed broken; a withdrawal signed for the owner gate with a forged ML-DSA-44 key | Owner PQGate `BadSignature` |
@@ -102,6 +106,6 @@ If the user wants the desk to trade on a schedule, propose a loop they approve, 
 ## Who enforces what
 
 - **Bloxchain account**: who may request, approve, cancel and submit; which contract and function each step may call; the 24h time lock on held trades and withdrawals.
-- **TradeGuard**: allowed assets and fee tier, routine/large/daily caps, a Chainlink-bounded minimum output, and output always paid to the account.
+- **TradeGuard**: allowed assets, routine/large/daily caps, a Chainlink-bounded minimum output, and output always paid to the account. On the routed path it funds the Universal Router and runs the route in the same call, then checks the router kept none of the input and the account received at least the floor.
 - **PQGates** (three, each with its own ML-DSA-44 key, verified on-chain): the sentinel gate is a broadcaster; the owner gate is the owner and a second broadcaster; the recovery gate is the recovery. No ECDSA key holds a protected role.
 - **Sentinel** (local, deterministic): pre-checks and rate limits before co-signing. It is advisory; the chain has the final word.

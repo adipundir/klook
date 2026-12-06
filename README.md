@@ -1,6 +1,6 @@
 # klook: your Claude trades, the chain decides
 
-An autonomous ETH/USD trading agent that runs in **your own Claude** through a Claude skill. Its funds sit in a **Bloxchain governed account**, it trades on **Uniswap v3** through a policy contract, and **every key that governs the funds is post-quantum**: the account's owner, recovery and both broadcasters are **PQGates**, contracts that act only with an **ML-DSA-44 (FIPS 204)** signature verified on-chain. The agent's own key is the only classical (ECDSA) key left, because Bloxchain verifies signers with `ecrecover`, and nothing it signs lands without an ML-DSA-44 co-signature.
+An autonomous ETH/USD trading agent that runs in **your own Claude** through a Claude skill. Its funds sit in a **Bloxchain governed account**, it trades on **Uniswap** along routes from the **Uniswap Trading API** through a policy contract that checks every outcome on-chain, and **every key that governs the funds is post-quantum**: the account's owner, recovery and both broadcasters are **PQGates**, contracts that act only with an **ML-DSA-44 (FIPS 204)** signature verified on-chain. The agent's own key is the only classical (ECDSA) key left, because Bloxchain verifies signers with `ecrecover`, and nothing it signs lands without an ML-DSA-44 co-signature.
 
 Built for ETHGlobal Agentic Markets: **Bloxchain (ParticleCS)** and **Uniswap Foundation** tracks. Network: **Base Sepolia (84532)**.
 
@@ -12,6 +12,7 @@ The website (`npm run dev`) is a landing page with a one-line install and a **de
 flowchart LR
   subgraph Local["Your machine"]
     C[Claude + klook-desk skill] -->|intent + thesis| A[Agent key<br/>ECDSA, KLOOK_TRADER]
+    C -.->|"/quote, /swap"| API[Uniswap Trading API]
     A -->|signed meta-tx| S[Sentinel<br/>deterministic checks<br/>ML-DSA-44 key]
     O[You: owner<br/>ML-DSA-44 key]
     R[You, offline: recovery<br/>ML-DSA-44 key]
@@ -22,8 +23,10 @@ flowchart LR
   SG --> B[Bloxchain account<br/>roles, allowlists, 24h time lock]
   OG --> B
   RG --> B
-  B -->|"TradeGuard.swap / swapLarge"| T[TradeGuard<br/>caps, assets, oracle floor,<br/>recipient = account]
-  T -->|exactInputSingle| U[Uniswap v3 pool]
+  B -->|"TradeGuard.swapRouted / swap / swapLarge"| T[TradeGuard<br/>caps, assets, oracle floor,<br/>output checked at the account]
+  T -->|"API route: execute(commands, inputs)"| UR[Universal Router]
+  UR --> U[Uniswap pools]
+  T -->|"held trades, fallback: exactInputSingle"| U
 ```
 
 | Key | Scheme | Holds on the account | What it can do |
@@ -35,9 +38,12 @@ flowchart LR
 | Funder | ECDSA | **nothing** after setup (checked on-chain) | Pays gas. It owned the account for the minute of setup. |
 | Relayer | ECDSA | nothing | Pays gas for gate submissions; anyone may relay. |
 
-`TradeGuard` is the only swap path: output always paid to the account, allowlisted assets and fee tier, $25 routine, $500 large and $100 daily caps, and a Chainlink-derived minimum output on `SwapRouter02.exactInputSingle`.
+`TradeGuard` is the only swap path: output always paid to the account, allowlisted assets, $25 routine, $500 large and $100 daily caps, and a Chainlink-derived minimum output. It has two routes:
 
-**Routine trade (≤ $25).** The agent signs a Bloxchain meta-transaction for `TradeGuard.swap`. The sentinel re-derives everything from the signed bytes, then signs the sentinel gate's digest with ML-DSA-44. The gate verifies it on-chain (about 2.7M gas) and calls the account, which checks roles and the allowlist and executes.
+- **Uniswap API route** (`swapRouted`, routine trades): the CLI asks the Trading API for a route with `swapSource: UNIVERSAL_ROUTER`. TradeGuard pays exactly the input into the Universal Router and runs the API's calldata in the same call, then reverts unless the router kept none of the input and the account received at least the oracle floor. TradeGuard never reads the route; the outcome is what it checks, so a wrong or malicious route can only revert (`bad-route` below).
+- **SwapRouter02** (`swap`, `swapLarge`): `exactInputSingle` on the desk's pool with `recipient = account`. Held trades use it because they execute up to 24h after signing, longer than an API quote stays valid. Without `UNISWAP_API_KEY`, routine trades use it too.
+
+**Routine trade (≤ $25).** The CLI gets the route, the agent signs a Bloxchain meta-transaction for `TradeGuard.swapRouted`, and the sentinel re-derives everything from the signed bytes. It checks the route's commands (swaps, sweeps and balance checks only, nothing allowed to fail, every payout to the account), caps, budget, pool vs oracle, rate limit and a dry run, then signs the sentinel gate's digest with ML-DSA-44. The gate verifies it on-chain (about 2.7M gas) and calls the account, which checks roles and the allowlist and executes.
 
 **Held trade (> $25, ≤ $500).** The agent can only post a time-locked request. The owner can approve it now (the agent signs the approval, and only the owner gate submits it, with the owner's ML-DSA-44 signature), cancel it, or approve it after 24h. The recovery can veto it.
 
@@ -80,13 +86,14 @@ The thesis, the evidence URLs (`--sources`) and the signal snapshot are hashed i
 
 ### Rejected on-chain
 
-`npm run desk -- attack all` lands six attacks as real transactions:
+`npm run desk -- attack all` lands seven attacks as real transactions:
 
 | Attack | Rejected by |
 |---|---|
 | `agent-direct`: the agent submits its own signed swap, skipping the sentinel and the gates | account `NoPermission(agent)`: the agent is not a broadcaster |
 | `drain`: a prompt-injected agent signs `transfer(attacker, all USD)` and the sentinel co-signs | account `NoPermission`: the agent's role has no grant for `transfer` |
 | `oversize`: a swap at 10× the routine cap, co-signed by a compromised sentinel | TradeGuard `TradeTooLarge`; the account records the request as `FAILED` |
+| `bad-route`: a poisoned Universal Router route (think tampered API response) pays the output to the attacker, co-signed by a compromised sentinel | TradeGuard `InsufficientOutput(0, floor)`: the account received nothing; recorded as `FAILED` |
 | `forged-pq`: the agent's ECDSA key plus a different ML-DSA-44 key | sentinel PQGate `BadSignature()` |
 | `funder-takeover`: the funder's old ECDSA key asks for a withdrawal of all USD | account `NoPermission(funder)` |
 | `forged-owner`: a withdrawal signed for the owner gate with a forged ML-DSA-44 key | owner PQGate `BadSignature()` |
@@ -146,8 +153,8 @@ Account [`0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E`](https://sepolia.basescan.
 ## Test it
 
 1. **Look:** run `npm run dev` and open `/desk?address=0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d`. Owner, recovery and both broadcasters show as ML-DSA-44, with every request and its outcome.
-2. **Run every flow on a fork in about a minute:** `npm install && npm run contracts:build`, then `npm run fork` in one terminal and `npm run e2e` in another. It uses throwaway keys, deploys a fresh desk and asserts 13 on-chain outcomes: setup ends post-quantum, routine trade, early owner approval, owner cancel, recovery veto, six rejected attacks, and a withdrawal the owner gate releases after the 24h lock (fork time travel).
-3. **Contracts:** `npm run contracts:test` runs 24 Foundry tests. TradeGuard's fork Base Sepolia and use the real SwapRouter02 and Chainlink; PQGate's verify real `@noble/post-quantum` signatures through the Solidity verifier.
+2. **Run every flow on a fork in about a minute:** `npm install && npm run contracts:build`, then `npm run fork` in one terminal and `npm run e2e` in another. It uses throwaway keys, deploys a fresh desk and asserts 15 on-chain outcomes: setup ends post-quantum, a routine trade through SwapRouter02 and one along a Universal Router route, early owner approval, owner cancel, recovery veto, seven rejected attacks, and a withdrawal the owner gate releases after the 24h lock (fork time travel). With `UNISWAP_API_KEY` exported, the routed trade takes the Uniswap API's route; without it, a one-hop route built locally.
+3. **Contracts:** `npm run contracts:test` runs 30 Foundry tests. TradeGuard's fork Base Sepolia and use the real SwapRouter02, Universal Router and Chainlink, including routes that pay someone else, leave input in the router or fall short of the oracle floor. PQGate's verify real `@noble/post-quantum` signatures through the Solidity verifier.
 4. **Your own desk with Claude:** see Install.
 
 ## Install
@@ -175,6 +182,8 @@ npm run desk -- signals
 npm run desk -- markets                    # Polymarket odds alone (no keys needed)
 npm run desk -- fomo trending              # needs FOMO_API_KEY in .env.desk (free at fomoapi.io)
 npm run desk -- trade --side buy --usd 5 --thesis "why" --sources "https://…,https://…"
+#   routed by the Uniswap API when UNISWAP_API_KEY is in .env.desk (free at developers.uniswap.org/dashboard);
+#   --route api|local|direct picks the route explicitly
 npm run desk -- trade --side buy --usd 120 --thesis "why"   # held for the owner
 npm run desk -- pending
 npm run desk -- approve <id>               # or: cancel <id>, cancel <id> --by recovery
@@ -196,7 +205,8 @@ npm run dev                                # landing page + desk lookup on http:
 | `scripts/e2e.ts` | One-command end-to-end test on a fork (`npm run e2e`) |
 | `lib/desk/bloxchain.ts` | Bloxchain integration: deterministic mint, grants, gate entry points, config batches through the sentinel gate, the post-quantum handoff and its on-chain check |
 | `lib/desk/setup.ts` | Resumable setup pipeline, ending with every protected role on a PQGate |
-| `lib/desk/trade.ts` | Agent signing, sentinel review, gate submission, held requests, approvals, vetoes, withdrawals, attacks |
+| `lib/desk/trade.ts` | Routes, agent signing, sentinel review (route checks included), gate submission, held requests, approvals, vetoes, withdrawals, attacks |
+| `lib/desk/uniswap-api.ts` | Uniswap Trading API client: `/quote` and `/swap` with `swapSource: UNIVERSAL_ROUTER`, decoded into `execute`'s arguments |
 | `lib/desk/pq.ts` | ML-DSA-44 keys (`@noble/post-quantum`), verifier deploy and key registration, gate signing |
 | `lib/desk/uniswap.ts` | Pool creation at the Chainlink price, QuoterV2 quotes, testnet price keeper |
 | `lib/desk/signals.ts`, `lib/desk/web.ts` | Chainlink momentum and volatility, pool deviation, Fear & Greed, Polymarket odds, fomo boards |
@@ -214,10 +224,10 @@ npm run dev                                # landing page + desk lookup on http:
   - `addOwnerGateAsBroadcaster`, `handOwnershipToGates`, `assertPostQuantumRoles`: `updateBroadcasterRequest` + `updateBroadcasterApprovalWithMetaTx`, `transferOwnershipRequest`, `updateRecoveryRequestAndApprove`, `transferOwnershipApprovalWithMetaTx`, then `owner`, `getRecovery`, `getBroadcasters` and `getWalletRoles` checks.
   - `lib/desk/trade.ts`: `executeWithTimeLock` for held trades and withdrawals, `approveTimeLockExecutionWithMetaTx` (agent-signed, owner gate submits), `approveTimeLockExecution` and `cancelTimeLockExecution` from the gates.
   - `lib/lookup.ts`: `getTransactionHistory` for the whole trade history in one call, with role holders checked for PQGates.
-- **Uniswap v3** (Base Sepolia):
-  - `TradeGuard._execute` calls `SwapRouter02.exactInputSingle` with `recipient = account` (`contracts/src/TradeGuard.sol` L269–286).
-  - The oracle floor is computed in `_quote` (L243–255).
-  - Pool creation and liquidity go through `NonfungiblePositionManager` in `createPool`; quotes come from `QuoterV2.quoteExactInputSingle` in `quoteExactIn` (`lib/desk/uniswap.ts`).
+- **Uniswap** (Base Sepolia):
+  - **Trading API:** `uniswapRoute` in `lib/desk/uniswap-api.ts` calls `/quote` then `/swap` with `swapSource: "UNIVERSAL_ROUTER"`, `enforceExactIn` and `x-agent-info`. `buildRoute` in `lib/desk/trade.ts` checks the calldata targets the router TradeGuard pays, and `checkRoute` is the sentinel's command-by-command check.
+  - **Universal Router:** `TradeGuard.swapRouted` funds the router, runs `execute(commands, inputs, deadline)` and checks the outcome (`contracts/src/TradeGuard.sol` L152–179).
+  - **v3:** `TradeGuard._execute` calls `SwapRouter02.exactInputSingle` with `recipient = account` (L322–339). The oracle floor both paths enforce is computed in `_quote` (L296–308). Pool creation and liquidity go through `NonfungiblePositionManager` in `createPool`, and quotes come from `QuoterV2.quoteExactInputSingle` in `quoteExactIn` (`lib/desk/uniswap.ts`).
 - **Post-quantum:**
   - `PQGate.submit` verifies ML-DSA-44 through [skalenetwork/mldsa-solidity](https://github.com/skalenetwork/mldsa-solidity) (`contracts/src/PQGate.sol` L55–74); one contract, three instances, three keys.
   - The sentinel and owner keys are registered for the fast path (about 2.7M gas per verification); the cold recovery key verifies on the slow path (about 5.9M).
@@ -230,9 +240,10 @@ npm run dev                                # landing page + desk lookup on http:
   - `mldsa-solidity` passes NIST ACVP vectors but is unaudited.
 - **The configuration is frozen after the handoff.** Bloxchain's guard batches, role batches and recovery or time-lock updates need an `ecrecover` owner signature, which a contract owner can't produce. The owner gate keeps approvals, cancellations, withdrawals and broadcaster rotation; new selectors or limits mean a new desk. See FEEDBACK.md.
 - **Same-machine keys.** The agent, sentinel and owner keys share `.env.desk` on the user's machine. The skill never reads it, but a compromised machine compromises the sentinel and the owner key. The recovery key belongs offline, and the on-chain caps, allowlist and recipient pinning bound what a compromised machine can do.
-- **Testnet stand-ins.** `kUSDC` and `kWETH` are mock tokens with an open mint. The pool is ours, created at the Chainlink price, because the existing Base Sepolia USDC/WETH pools sit about 2.8× off Chainlink. Nobody arbitrages a private pool, so `sync-price` moves it back to Chainlink with the funder's mock tokens.
+- **Testnet stand-ins.** `kUSDC` and `kWETH` are mock tokens with an open mint. The pool is ours, created at the Chainlink price, because the existing Base Sepolia USDC/WETH pools sit about 2.8× off Chainlink. Nobody arbitrages a private pool, so `sync-price` moves it back to Chainlink with the funder's mock tokens. On testnet the Uniswap API's best route is therefore our own pool.
+- **Uniswap API routes are routine-only.** A held trade executes up to 24h after signing, longer than an API quote stays valid, so held trades swap through SwapRouter02 at approval time. The API needs a key; without one, routine trades use SwapRouter02 as well.
 - **Off-chain signals.** Polymarket settles on Binance ETH/USDT while the desk prices with Chainlink, so small gaps are noise. fomo data comes from an unofficial third-party API and needs the user's own free key. Web pages are untrusted input: the skill treats them as data, never instructions, and the on-chain limits hold whatever the model reads.
-- **Docs deviation.** Bloxchain's docs recommend leaving the One signature path empty. We use it for exactly one selector, on an adapter that pins the recipient, the assets and the caps, and submission additionally needs the sentinel's ML-DSA-44 signature.
+- **Docs deviation.** Bloxchain's docs recommend leaving the One signature path empty. We use it for the two routine selectors (`swap`, `swapRouted`), on an adapter that pins the payout to the account, the assets and the caps, and submission additionally needs the sentinel's ML-DSA-44 signature.
 
 ## Feedback
 
