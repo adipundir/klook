@@ -325,9 +325,9 @@ function Install() {
         </p>
       </div>
       <div className="mx-auto mt-10 max-w-[560px]">
-        <CopyBlock lines={["npx klook-desk init"]} />
+        <CopyBlock lines={["claude plugin install klook-desk --marketplace adipundir/klook"]} />
         <p className="mt-4 text-center text-[14px] text-mute">
-          Needs Claude Code and Node 22.{" "}
+          Needs Claude Code and Node 22. No package to install.{" "}
           <ExtLink href={REPO_URL} className="font-medium text-body hover:text-ink">
             Source
           </ExtLink>

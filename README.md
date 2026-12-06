@@ -159,13 +159,17 @@ Account [`0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E`](https://sepolia.basescan.
 
 ## Install
 
+klook is a Claude Code skill. The skill folder carries everything it runs: `SKILL.md`, the desk script (`scripts/klook-desk.mjs`, every dependency bundled) and the contract artifacts setup deploys. There is no package to install and no init step.
+
 ```bash
-npx klook-desk init
+claude plugin install klook-desk --marketplace adipundir/klook
 ```
 
-`init` creates testnet keys in `~/.klook/.env.desk` and installs the `klook-desk` skill into `~/.claude/skills`. Send the printed funder address at least 0.001 Base Sepolia ETH, then open Claude Code anywhere and say "set up my klook desk". Every desk command then runs as `npx -y klook-desk <command>`. Needs Node 22+; no Foundry, because the package ships the contract artifacts.
+Or, inside Claude Code: `/plugin marketplace add adipundir/klook`, then `/plugin install klook-desk@klook`. To install without the plugin system, copy `plugin/skills/klook-desk/` from this repo to `~/.claude/skills/klook-desk/`.
 
-The package is built from this repo with `npm run cli:build`: it bundles `scripts/desk.ts`, copies the five deployable artifacts, and rewrites the skill's commands for npx. Publish it from `cli/`.
+Then say "set up my klook desk". On first run the skill creates testnet keys in `~/.klook/.env.desk` and asks you to send the funder address at least 0.001 Base Sepolia ETH. Needs Node 22+; no Foundry. Reads and the agent's own trades run without permission prompts. Owner actions (approve, cancel, withdraw), setup and attacks still ask you first.
+
+The skill is built from this repo with `npm run skill:build`: it bundles `scripts/desk.ts`, copies the five deployable artifacts and points the skill's commands at the bundled script. The marketplace catalog is `.claude-plugin/marketplace.json`.
 
 ## Run from source
 
@@ -212,7 +216,7 @@ npm run dev                                # landing page + desk lookup on http:
 | `lib/desk/signals.ts`, `lib/desk/web.ts` | Chainlink momentum and volatility, pool deviation, Fear & Greed, Polymarket odds, fomo boards |
 | `contracts/src/TradeGuard.sol`, `PQGate.sol`, `MockERC20.sol` | Contracts, with Foundry tests in `contracts/test/` |
 | `app/`, `lib/lookup.ts` | Landing page and the desk lookup (`/desk?address=…`) |
-| `cli/` | The `klook-desk` npm package |
+| `plugin/`, `.claude-plugin/marketplace.json` | The installable skill (a Claude Code plugin), built by `npm run skill:build` |
 | `deployments/` | Addresses and setup transaction hashes (`base-sepolia.json` is v2, `base-sepolia-v1.json` the hybrid desk) |
 
 ### Sponsor integrations
