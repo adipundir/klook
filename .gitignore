@@ -43,3 +43,6 @@ next-env.d.ts
 # klook desk local state (intents, sentinel log, setup progress) and fork deployments
 .desk/
 deployments/*-fork*.json
+
+# demo video and its recorded inputs
+/demo/
