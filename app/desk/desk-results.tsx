@@ -3,7 +3,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import type { NetworkConfig } from "@/lib/deployments";
 import { ago, duration, shortHex, tokenAmount, usd8, utc } from "@/lib/format";
-import { lookupDesks, type DeskView, type RoleHolder, type TokenHolding, type TradeRecord } from "@/lib/lookup";
+import { lookupDesks, type DeskRecord, type DeskView, type RoleHolder, type TokenHolding } from "@/lib/lookup";
 import { ArrowUpRightIcon, SwapIcon } from "../_components/art";
 import { Chip, ExtLink, Skeleton, pillSmall, type Tone } from "../_components/ui";
 
@@ -118,7 +118,7 @@ function Desk({ desk, network, now }: { desk: DeskView; network: NetworkConfig; 
 
       <div className="grid gap-6 lg:grid-cols-[1fr_2fr]">
         <Holdings holdings={desk.holdings} />
-        <Trades desk={desk} now={now} />
+        <Activity desk={desk} now={now} />
       </div>
     </article>
   );
@@ -180,61 +180,83 @@ function Holdings({ holdings }: { holdings: TokenHolding[] }) {
   );
 }
 
-function statusOf(t: TradeRecord, now: bigint): { label: string; tone: Tone; note?: string } {
-  switch (t.status) {
+function statusOf(r: DeskRecord, now: bigint): { label: string; tone: Tone; note?: string } {
+  switch (r.status) {
     case "COMPLETED":
-      return { label: t.kind === "large" ? "Approved" : "Done", tone: "good" };
+      return { label: r.kind === "routine" ? "Done" : r.kind === "large" ? "Approved" : "Sent", tone: "good" };
     case "PENDING":
       return {
         label: "Held",
         tone: "warn",
-        note: t.releaseTime > now ? `${duration(t.releaseTime - now)} left to review` : "awaiting the owner",
+        note:
+          r.releaseTime > now
+            ? `${duration(r.releaseTime - now)} left to ${r.kind === "withdrawal" ? "veto" : "review"}`
+            : "awaiting the owner",
       };
     case "CANCELLED":
       return { label: "Cancelled", tone: "muted" };
     case "FAILED":
       return { label: "Refused", tone: "bad" };
     default:
-      return { label: t.status, tone: "muted" };
+      return { label: r.status, tone: "muted" };
   }
 }
 
-function Trades({ desk, now }: { desk: DeskView; now: bigint }) {
+function RecordTitle({ r }: { r: DeskRecord }) {
+  if (r.kind === "withdrawal") {
+    return (
+      <>
+        Withdraw{" "}
+        <span className="font-mono font-medium">
+          {tokenAmount(r.token.amount, r.token.decimals, 4)} {r.token.symbol}
+        </span>
+        <span className="text-mute"> → </span>
+        <span className="font-mono font-medium">{shortHex(r.to)}</span>
+      </>
+    );
+  }
   return (
-    <Panel title="Trades" aside={desk.trades.length ? `${desk.trades.length}` : undefined}>
-      {desk.trades.length === 0 ? (
+    <>
+      {r.side === "buy" ? "Buy" : "Sell"}{" "}
+      <span className="font-mono font-medium">
+        {tokenAmount(r.tokenIn.amount, r.tokenIn.decimals, 4)} {r.tokenIn.symbol}
+      </span>
+      <span className="text-mute"> → ≥ </span>
+      <span className="font-mono font-medium">
+        {tokenAmount(r.tokenOut.minAmount, r.tokenOut.decimals, 4)} {r.tokenOut.symbol}
+      </span>
+    </>
+  );
+}
+
+function Activity({ desk, now }: { desk: DeskView; now: bigint }) {
+  return (
+    <Panel title="Activity" aside={desk.activity.length ? `${desk.activity.length}` : undefined}>
+      {desk.activity.length === 0 ? (
         <p className="text-[15px] text-mute">None yet.</p>
       ) : (
         <ul>
-          {desk.trades.map((t) => {
-            const s = statusOf(t, now);
+          {desk.activity.map((r) => {
+            const s = statusOf(r, now);
+            const tint = r.kind === "withdrawal" ? "bg-sun" : r.side === "buy" ? "bg-leaf" : "bg-sky";
             return (
-              <li key={t.txId.toString()} className="flex items-center gap-4 border-t border-line py-3.5 first:border-t-0">
-                <span
-                  className={`grid size-9 shrink-0 place-items-center rounded-full text-[17px] text-white ${t.side === "buy" ? "bg-leaf" : "bg-sky"}`}
-                >
-                  <SwapIcon />
+              <li key={r.txId.toString()} className="flex items-center gap-4 border-t border-line py-3.5 first:border-t-0">
+                <span className={`grid size-9 shrink-0 place-items-center rounded-full text-[17px] text-white ${tint}`}>
+                  {r.kind === "withdrawal" ? <ArrowUpRightIcon /> : <SwapIcon />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-[15px] font-semibold text-ink">
-                    {t.side === "buy" ? "Buy" : "Sell"}{" "}
-                    <span className="font-mono font-medium">
-                      {tokenAmount(t.tokenIn.amount, t.tokenIn.decimals, 4)} {t.tokenIn.symbol}
-                    </span>
-                    <span className="text-mute"> → ≥ </span>
-                    <span className="font-mono font-medium">
-                      {tokenAmount(t.tokenOut.minAmount, t.tokenOut.decimals, 4)} {t.tokenOut.symbol}
-                    </span>
+                    <RecordTitle r={r} />
                   </span>
                   <span className="text-[13px] text-mute">
-                    #{t.txId.toString()} · {t.kind} ·{" "}
-                    <time dateTime={new Date(Number(t.requestedAt) * 1000).toISOString()} title={utc(t.requestedAt)}>
-                      {now >= t.requestedAt ? ago(now - t.requestedAt) : utc(t.requestedAt)}
+                    #{r.txId.toString()} · {r.kind} ·{" "}
+                    <time dateTime={new Date(Number(r.requestedAt) * 1000).toISOString()} title={utc(r.requestedAt)}>
+                      {now >= r.requestedAt ? ago(now - r.requestedAt) : utc(r.requestedAt)}
                     </time>
                     {s.note ? ` · ${s.note}` : ""}
                   </span>
                 </span>
-                <Chip tone={s.tone} title={t.status}>
+                <Chip tone={s.tone} title={r.status}>
                   {s.label}
                 </Chip>
               </li>

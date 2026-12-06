@@ -43,7 +43,6 @@ import {
   keccak256,
   parseEventLogs,
   toBytes,
-  toFunctionSelector,
   zeroAddress,
   type Address,
   type Hex,
@@ -51,6 +50,7 @@ import {
 } from "viem";
 import type { GateRole, PqGates } from "../deployments";
 import { ensureGas, type Actor, type Desk } from "./context";
+import { DESK_FUNCTIONS, ERC20_TRANSFER_SELECTOR, selectorOf, type DeskFunction } from "./functions";
 import { GATE_SUBMIT_GAS, gateKey, signForGate, submitViaGate, type MldsaKey } from "./pq";
 
 // ============ What the desk registers on the account ============
@@ -58,40 +58,6 @@ import { GATE_SUBMIT_GAS, gateKey, signForGate, submitViaGate, type MldsaKey } f
 export const TIME_LOCK_SEC = 86_400n; // BasicAccount floor (1 day)
 export const TRADER_ROLE_NAME = "KLOOK_TRADER";
 export const TRADER_ROLE = keccak256(toBytes(TRADER_ROLE_NAME));
-
-/** Built-in BasicAccount schema `transfer(address,uint256)`; time-delay actions only. */
-export const ERC20_TRANSFER_SELECTOR = EngineBlox.ERC20_TRANSFER_SELECTOR as Hex;
-export const ERC20_TRANSFER_OPERATION = keccak256(toBytes("ERC20_TRANSFER"));
-
-export const DESK_FUNCTIONS = {
-  swap: {
-    signature: "swap(address,address,uint24,uint256,uint256,bytes32)",
-    operation: "KLOOK_SWAP",
-    actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE, TxAction.EXECUTE_META_REQUEST_AND_APPROVE],
-  },
-  swapLarge: {
-    signature: "swapLarge(address,address,uint24,uint256,uint256,bytes32)",
-    operation: "KLOOK_SWAP_LARGE",
-    actions: [
-      TxAction.EXECUTE_TIME_DELAY_REQUEST,
-      TxAction.EXECUTE_TIME_DELAY_APPROVE,
-      TxAction.EXECUTE_TIME_DELAY_CANCEL,
-      TxAction.SIGN_META_APPROVE,
-      TxAction.SIGN_META_CANCEL,
-      TxAction.EXECUTE_META_APPROVE,
-      TxAction.EXECUTE_META_CANCEL,
-    ],
-  },
-  approve: {
-    signature: "approve(address,uint256)",
-    operation: "KLOOK_TOKEN_APPROVE",
-    actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE, TxAction.EXECUTE_META_REQUEST_AND_APPROVE],
-  },
-} as const;
-
-export type DeskFunction = keyof typeof DESK_FUNCTIONS;
-export const selectorOf = (fn: DeskFunction): Hex => toFunctionSelector(DESK_FUNCTIONS[fn].signature);
-export const operationOf = (fn: DeskFunction): Hex => keccak256(toBytes(DESK_FUNCTIONS[fn].operation));
 
 interface Grant {
   role: Hex;

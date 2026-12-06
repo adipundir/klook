@@ -13,15 +13,14 @@ import {
   handOwnershipToGates,
   mintAccount,
   nextMintIndex,
-  operationOf,
   predictAccount,
   roleActions,
-  selectorOf,
   submitGovernedApprove,
   submitGuardBatch,
   submitRoleBatch,
 } from "./bloxchain";
 import { loadState, saveState, writeDeployment, type Desk, type SetupState } from "./context";
+import { operationOf, selectorOf } from "./functions";
 import { deployGate, deployMldsaVerifier, gateKey, registerMldsaKey } from "./pq";
 import { POOL_FEE, createPool, mintTokens } from "./uniswap";
 

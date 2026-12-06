@@ -22,11 +22,12 @@ import {
 import { pqGateAbi, tradeGuardAbi } from "./abis";
 import { createClients } from "./chain";
 import { resolveNetwork, type Deployment, type NetworkConfig } from "./deployments";
-import { selectorOf } from "./desk/bloxchain";
+import { ERC20_TRANSFER_SELECTOR, selectorOf } from "./desk/functions";
 
 /** How many deterministic mint indexes per wallet are probed (setup mints at the wallet's next free index). */
 const DISCOVERY_INDEXES = 16n;
 const SWAP_PARAMS = parseAbiParameters("address, address, uint24, uint256, uint256, bytes32");
+const TRANSFER_PARAMS = parseAbiParameters("address, uint256");
 
 export interface TokenHolding {
   address: Address;
@@ -39,23 +40,35 @@ export interface TokenHolding {
   stable: boolean;
 }
 
-export interface TradeRecord {
+interface RecordBase {
   txId: bigint;
-  /** `routine`: agent signed alone within the routine cap. `large`: time-locked, owner-reviewed. */
-  kind: "routine" | "large";
-  side: "buy" | "sell";
   /** Bloxchain record status: PENDING, COMPLETED, FAILED, CANCELLED, … */
   status: string;
   requester: Address;
-  tokenIn: { symbol: string; amount: bigint; decimals: number };
-  /** Minimum the agent asked for; TradeGuard raises it to its Chainlink floor at execution. */
-  tokenOut: { symbol: string; minAmount: bigint; decimals: number };
-  intentHash: Hex;
   /** Unix seconds the request was created (release time minus the account's time lock). */
   requestedAt: bigint;
   /** Unix seconds a held request becomes approvable on the delayed path. */
   releaseTime: bigint;
 }
+
+export interface TradeRecord extends RecordBase {
+  /** `routine`: agent signed alone within the routine cap. `large`: time-locked, owner-reviewed. */
+  kind: "routine" | "large";
+  side: "buy" | "sell";
+  tokenIn: { symbol: string; amount: bigint; decimals: number };
+  /** Minimum the agent asked for; TradeGuard raises it to its Chainlink floor at execution. */
+  tokenOut: { symbol: string; minAmount: bigint; decimals: number };
+  intentHash: Hex;
+}
+
+/** A token transfer out of the account: requested by the owner, held for the time lock, vetoable by the recovery. */
+export interface WithdrawalRecord extends RecordBase {
+  kind: "withdrawal";
+  token: { symbol: string; amount: bigint; decimals: number };
+  to: Address;
+}
+
+export type DeskRecord = TradeRecord | WithdrawalRecord;
 
 /** A protected role holder and whether it is a PQGate (acts only with an ML-DSA-44 signature verified on-chain). */
 export interface RoleHolder {
@@ -81,8 +94,8 @@ export interface DeskView {
     maxSlippageBps: number;
   } | null;
   holdings: TokenHolding[];
-  /** Newest first. Every swap the agent requested, including held, cancelled and failed ones. */
-  trades: TradeRecord[];
+  /** Newest first. Every swap the agent requested (held, cancelled and failed ones too) and every withdrawal request. */
+  activity: DeskRecord[];
   /** Per-section read errors; the rest of the view is still valid. */
   errors: string[];
 }
@@ -218,29 +231,42 @@ async function readDesk(network: NetworkConfig, account: Address): Promise<DeskV
   const byToken = new Map(holdings.map((h) => [h.address.toLowerCase(), h]));
   const swap = selectorOf("swap");
   const swapLarge = selectorOf("swapLarge");
-  const trades: TradeRecord[] = [];
+  const activity: DeskRecord[] = [];
   for (const record of history) {
     const selector = record.params.executionSelector.toLowerCase();
-    if (selector !== swap && selector !== swapLarge) continue;
-    const [tokenIn, tokenOut, , amountIn, minOut, intentHash] = decodeAbiParameters(SWAP_PARAMS, record.params.executionParams);
-    const tin = byToken.get(tokenIn.toLowerCase());
-    const tout = byToken.get(tokenOut.toLowerCase());
-    trades.push({
+    const base: RecordBase = {
       txId: record.txId,
-      kind: selector === swap ? "routine" : "large",
-      side: tin?.stable ? "buy" : "sell",
       status: txStatusName(Number(record.status)),
       requester: record.params.requester,
-      tokenIn: { symbol: tin?.symbol ?? tokenIn, amount: amountIn, decimals: tin?.decimals ?? 18 },
-      tokenOut: { symbol: tout?.symbol ?? tokenOut, minAmount: minOut, decimals: tout?.decimals ?? 18 },
-      intentHash,
       requestedAt: record.releaseTime - timeLockSec,
       releaseTime: record.releaseTime,
-    });
+    };
+    if (selector === swap || selector === swapLarge) {
+      const [tokenIn, tokenOut, , amountIn, minOut, intentHash] = decodeAbiParameters(SWAP_PARAMS, record.params.executionParams);
+      const tin = byToken.get(tokenIn.toLowerCase());
+      const tout = byToken.get(tokenOut.toLowerCase());
+      activity.push({
+        ...base,
+        kind: selector === swap ? "routine" : "large",
+        side: tin?.stable ? "buy" : "sell",
+        tokenIn: { symbol: tin?.symbol ?? tokenIn, amount: amountIn, decimals: tin?.decimals ?? 18 },
+        tokenOut: { symbol: tout?.symbol ?? tokenOut, minAmount: minOut, decimals: tout?.decimals ?? 18 },
+        intentHash,
+      });
+    } else if (selector === ERC20_TRANSFER_SELECTOR) {
+      const [to, amount] = decodeAbiParameters(TRANSFER_PARAMS, record.params.executionParams);
+      const token = byToken.get(record.params.target.toLowerCase());
+      activity.push({
+        ...base,
+        kind: "withdrawal",
+        token: { symbol: token?.symbol ?? record.params.target, amount, decimals: token?.decimals ?? 18 },
+        to,
+      });
+    }
   }
-  trades.sort((a, b) => (a.txId > b.txId ? -1 : 1));
+  activity.sort((a, b) => (a.txId > b.txId ? -1 : 1));
 
-  return { account, owner, recovery, tradeGuard, broadcasters, timeLockSec, limits, holdings, trades, errors };
+  return { account, owner, recovery, tradeGuard, broadcasters, timeLockSec, limits, holdings, activity, errors };
 }
 
 /**

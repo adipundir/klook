@@ -27,13 +27,9 @@ import {
 import { mockErc20Abi, pqGateAbi, tradeGuardAbi } from "../abis";
 import type { Deployment, GateRole, TokenInfo } from "../deployments";
 import {
-  ERC20_TRANSFER_OPERATION,
-  ERC20_TRANSFER_SELECTOR,
   accountCall,
   directCall,
   guardReader,
-  operationOf,
-  selectorOf,
   signExistingMetaTx,
   signNewMetaTx,
   txIdsFromReceipt,
@@ -41,6 +37,7 @@ import {
   type Outcome,
 } from "./bloxchain";
 import { ensureGas, explorerTx, type Actor, type Desk } from "./context";
+import { ERC20_TRANSFER_OPERATION, ERC20_TRANSFER_SELECTOR, operationOf, selectorOf } from "./functions";
 import { deskPath } from "./home";
 import { gateKey, keyFromSeed, signForGate, type MldsaKey } from "./pq";
 import { snapshotHash, type SignalSnapshot } from "./signals";
