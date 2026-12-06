@@ -38,8 +38,8 @@
 
 ### What we used
 
-- **Uniswap Trading API**: `POST /quote` then `POST /swap`, with `swapSource: "UNIVERSAL_ROUTER"`, `enforceExactIn: true` and the `x-agent-info` attribution header (`lib/desk/uniswap-api.ts`). Routine trades take the API's route.
-- **Universal Router 2.1** on Base Sepolia: our policy adapter `TradeGuard.swapRouted` pays the input into the router and calls `execute(commands, inputs, deadline)` in the same call, then checks the outcome.
+- **Uniswap Trading API**: `POST /quote` then `POST /swap`, with `swapSource: "UNIVERSAL_ROUTER"`, `enforceExactIn: true` and the `x-agent-info` attribution header (`lib/desk/uniswap-api.ts`). Routine trades take the API's route wherever it can route the pair, and the agent reads the real Base market with `/quote` every cycle.
+- **Universal Router 2.1** on Base Sepolia and Base: our policy adapter `TradeGuard.swapRouted` pays the input into the router and calls `execute(commands, inputs, deadline)` in the same call, then checks the outcome.
 - **Uniswap v3** on Base Sepolia:
   - `NonfungiblePositionManager.createAndInitializePoolIfNecessary` and `mint` open our pool at the Chainlink price.
   - `UniswapV3Factory.getPool` and `QuoterV2.quoteExactInputSingle` handle discovery and quotes.
@@ -53,6 +53,7 @@
   - A tampered or malicious route can only revert. Our `bad-route` attack proves it on-chain.
   - The integration guide's "atomicity is on you" note describes this pattern exactly.
 - The v3 deployments pages are also served as markdown, and the API reference pages too (`.md` URLs), so an agent reads them in one fetch. `getPool`, a live quote, pool creation, liquidity and swaps from viem all worked on the first try.
+- **On Base mainnet the API worked first time, in both modes.** On a Base mainnet fork, real router-funded calldata for a WETH sale and a USDC purchase ran through our adapter and cleared its Chainlink floor. One route was a v4 → v3 multi-hop, and it needed no change on our side because the adapter checks outcomes, not routes. `gasFeeUSD` in quotes also gives our agent a cheap real-market price read for every cycle.
 - The warning not to assume identical addresses across chains is clear and sits where it matters.
 
 ### Friction
@@ -63,7 +64,14 @@
 
    Our fork tests caught it. A hand-built route that works in testing can still break in production.
    - **Ask:** call out the 2.1 input layouts in the docs and the SDK changelog, and reject inputs shorter than the full layout with a named error.
-2. **A key for every call, and no sandbox.** Testnet quotes go through the production endpoints and need a key. An agent can't try the API before a person signs up.
+2. **Base Sepolia doesn't route at all right now.** The supported-chains page and the FAQ list Base Sepolia (84532) with its Universal Router, but every Base Sepolia quote we tried failed, our pair and canonical WETH/USDC alike:
+   - plain `/quote` returned 404 `UpstreamTimeoutError` ("A routing dependency timed out or failed") on every retry over several minutes;
+   - `swapSource: "UNIVERSAL_ROUTER"` returned 422 "no balance-swap route available for this pair";
+   - the same key quoted Base mainnet and Ethereum Sepolia normally.
+
+   Our live testnet desk therefore falls back to SwapRouter02, and we proved the API route on a mainnet fork.
+   - **Ask:** a status indicator per chain, and a distinct error when a listed chain's routing is down, so agents don't retry a 404 that will never succeed.
+3. **A key for every call, and no sandbox.** Testnet quotes go through the production endpoints and need a key. An agent can't try the API before a person signs up.
    - **Ask:** a key-less, rate-limited testnet quote tier.
-3. **Testnet liquidity can't be used by oracle-bounded agents.** The existing Base Sepolia USDC/WETH v3 pools priced ETH at $3,260–$4,020 (fee tiers 100, 500, 3000 and 10000) while Chainlink ETH/USD on the same chain read $1,304. Any agent that checks slippage against an oracle can't trade there, so we deployed our own pool at the oracle price and run a keeper that moves it back.
+4. **Testnet liquidity can't be used by oracle-bounded agents.** The existing Base Sepolia USDC/WETH v3 pools priced ETH at $3,260–$4,020 (fee tiers 100, 500, 3000 and 10000) while Chainlink ETH/USD on the same chain read $1,304. Any agent that checks slippage against an oracle can't trade there, so we deployed our own pool at the oracle price and run a keeper that moves it back.
    - **Ask:** an arbitraged reference pool per testnet, or a documented price-sync helper for hackathon pools.
