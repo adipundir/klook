@@ -200,6 +200,8 @@ npm run dev                                # landing page + desk lookup on http:
 
 **Rehearse on a fork:** `npm run fork`, then any command with `--network base-sepolia-fork`.
 
+**Deploy the site:** `npm run build`. Link previews need absolute URLs: Vercel fills in the deployment URL, and any other host needs `SITE_URL` (for example `SITE_URL=https://klook.example`).
+
 ## Repository
 
 | Path | What |
