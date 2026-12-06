@@ -12,6 +12,7 @@
     "contracts:build": "cd contracts && forge build",
     "contracts:test": "cd contracts && forge test",
     "cli:build": "npm run contracts:build && node cli/build.mjs",
+    "e2e": "tsx scripts/e2e.ts",
     "fork": "anvil --fork-url https://sepolia.base.org --chain-id 84532 --port 8545 --compute-units-per-second 300 --retries 10 --fork-retry-backoff 1000"
   },
   "dependencies": {
