@@ -7,7 +7,7 @@ let cached: string | null = null;
 /**
  * Where the desk keeps keys, setup state, intents and deployments. `KLOOK_HOME` wins. A klook checkout
  * (`contracts/foundry.toml` or `.env.desk` in the working directory) uses itself, so `npm run desk` keeps
- * working in the repo. The npm package uses `~/.klook`, wherever Claude runs it from.
+ * working in the repo. The skill's bundled script uses `~/.klook`, wherever Claude runs it from.
  */
 export function deskHome(): string {
   if (cached) return cached;
@@ -20,5 +20,6 @@ export function deskHome(): string {
 
 export const deskPath = (...parts: string[]) => path.join(deskHome(), ...parts);
 
-/** How a user runs a desk command: the npm package build defines KLOOK_CMD; a checkout uses the npm script. */
-export const deskCommand = (args: string) => `${process.env.KLOOK_CMD ?? "npm run desk --"} ${args}`;
+/** How a user runs a desk command: the skill's bundled script runs itself with node; a checkout uses the npm script. */
+export const deskCommand = (args: string) =>
+  process.env.KLOOK_BUNDLE ? `node "${process.argv[1]}" ${args}` : `npm run desk -- ${args}`;

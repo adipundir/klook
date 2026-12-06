@@ -43,9 +43,3 @@ next-env.d.ts
 # klook desk local state (intents, sentinel log, setup progress) and fork deployments
 .desk/
 deployments/*-fork*.json
-
-# klook-desk npm package build output (npm run cli:build)
-/cli/dist/
-/cli/artifacts/
-/cli/skill/
-*.tgz

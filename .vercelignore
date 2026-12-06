@@ -5,8 +5,8 @@
 .next/
 node_modules/
 .vercel/
-# The site needs neither the Foundry project nor the npm package.
+# The site needs neither the Foundry project nor the installable skill.
 contracts/
-cli/
-*.tgz
+plugin/
+.claude-plugin/
 deployments/*-fork*.json

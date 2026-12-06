@@ -1,0 +1,12 @@
+{
+  "name": "klook-desk",
+  "description": "Autonomous ETH/USD trading desk for Claude: Bloxchain governed account, Uniswap API routes checked on-chain, post-quantum (ML-DSA-44) keys. Base Sepolia testnet.",
+  "author": {
+    "name": "Aditya Pundir",
+    "url": "https://github.com/adipundir"
+  },
+  "homepage": "https://github.com/adipundir/klook#readme",
+  "repository": "https://github.com/adipundir/klook",
+  "license": "MIT",
+  "keywords": ["trading", "agent", "bloxchain", "uniswap", "post-quantum", "base-sepolia"]
+}

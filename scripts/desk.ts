@@ -1,11 +1,11 @@
 /**
  * klook desk CLI — the hands of the Claude skill (klook-desk).
  *
- *   npx klook-desk <command> [options]           (the npm package; state in ~/.klook)
- *   npm run desk -- <command> [options]          (a checkout; state in the repo)
+ *   node <skill>/scripts/klook-desk.mjs <command> [options]   (the installed skill; state in ~/.klook)
+ *   npm run desk -- <command> [options]                       (a checkout; state in the repo)
  *   network: --network base-sepolia | base-sepolia-fork
  *
- * Commands: init, keys, setup, status, signals, markets, fomo, trade, pending, approve, cancel, attack, sync-price.
+ * Commands: keys, setup, status, signals, markets, fomo, trade, pending, approve, cancel, withdraw, attack, sync-price.
  * Secrets come from .env.desk and are never printed.
  */
 import { formatEther, formatUnits, isAddress, parseUnits, zeroAddress, type Address } from "viem";
@@ -15,8 +15,7 @@ import { resolveNetwork, type Deployment, type GateRole } from "../lib/deploymen
 import { TRADER_ROLE, guardReader } from "../lib/desk/bloxchain";
 import { createDesk, explorerAddress, findDeployment, readDeployment, type Desk } from "../lib/desk/context";
 import { ensureKeys, envFile } from "../lib/desk/env";
-import { deskCommand, deskHome, deskPath } from "../lib/desk/home";
-import { installSkill } from "../lib/desk/install";
+import { deskCommand, deskPath } from "../lib/desk/home";
 import { setup } from "../lib/desk/setup";
 import { readSignals } from "../lib/desk/signals";
 import {
@@ -144,7 +143,6 @@ async function main() {
 
   if (command === "help") {
     console.log(`commands:
-  init                          create keys and install the Claude skill (run once)
   keys                          create or upgrade .env.desk (testnet keys); print actor addresses and balances
   setup                         deploy + provision everything (idempotent, resumable); ends with every
                                 protected role on a PQGate (ML-DSA-44) and the funder holding none
@@ -169,21 +167,16 @@ options: --network base-sepolia | base-sepolia-fork`);
     return;
   }
 
-  if (command === "init" || command === "keys") {
+  if (command === "keys") {
     const added = ensureKeys();
     const desk = createDesk();
     console.log(`${added.length ? `added ${added.join(", ")} to` : "using"} ${envFile()}`);
-    if (command === "init") {
-      const skill = installSkill();
-      console.log(skill ? `installed the klook-desk skill at ${skill}` : `the klook-desk skill loads from .claude/skills in ${deskHome()}`);
-    }
     for (const actor of [desk.funder, desk.agent, desk.relayer]) {
       const balance = await desk.client.getBalance({ address: actor.address });
       console.log(`${actor.label.padEnd(18)} ${actor.address}  ${formatEther(balance)} ETH`);
     }
     console.log("owner, recovery and sentinel are ML-DSA-44 keys: setup deploys a PQGate for each");
-    console.log(`fund the funder with ≥0.001 ETH on ${desk.network.name} before \`setup\``);
-    if (command === "init") console.log(`then open Claude Code and say "set up my klook desk"`);
+    console.log(`fund the funder with ≥0.001 ETH on ${desk.network.name}, then \`${deskCommand("setup")}\``);
     return;
   }
 

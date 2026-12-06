@@ -1,6 +1,6 @@
 ---
 name: klook-desk
-description: Operate the klook governed trading desk, an autonomous ETH/USD trading agent whose funds sit in a Bloxchain governed account on Base Sepolia, trade on Uniswap v3 through the TradeGuard policy contract, and need a post-quantum (ML-DSA-44) sentinel co-signature verified on-chain. Use when the user asks to set up the desk or its account, check desk status, balances or budget, read market signals (on-chain, Polymarket odds, fomo social flow, crypto news from the web), decide or place trades (buy/sell ETH, rebalance, DCA), run the trading cycle on a schedule, review, approve or cancel held large trades, or demonstrate the on-chain guardrails and rejected actions.
+description: Operate the klook governed trading desk, an autonomous ETH/USD trading agent whose funds sit in a Bloxchain governed account on Base Sepolia, trade on Uniswap along Uniswap Trading API routes through the TradeGuard policy contract, and need a post-quantum (ML-DSA-44) sentinel co-signature verified on-chain. Use when the user asks to set up the desk or its account, check desk status, balances or budget, read market signals (on-chain, Polymarket odds, fomo social flow, crypto news from the web), decide or place trades (buy/sell ETH, rebalance, DCA), run the trading cycle on a schedule, review, approve or cancel held large trades, or demonstrate the on-chain guardrails and rejected actions.
 ---
 
 # klook desk

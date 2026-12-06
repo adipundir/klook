@@ -1,0 +1,17 @@
+{
+  "name": "klook",
+  "owner": {
+    "name": "Aditya Pundir",
+    "url": "https://github.com/adipundir"
+  },
+  "metadata": {
+    "description": "klook: an autonomous trading agent for your own Claude, held to on-chain limits."
+  },
+  "plugins": [
+    {
+      "name": "klook-desk",
+      "source": "./plugin",
+      "description": "Autonomous ETH/USD trading desk for Claude: Bloxchain governed account, Uniswap API routes checked on-chain, post-quantum (ML-DSA-44) keys. Base Sepolia testnet."
+    }
+  ]
+}
