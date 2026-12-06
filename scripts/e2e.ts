@@ -1,9 +1,10 @@
 /**
  * End-to-end check of the post-quantum desk on a local Base Sepolia fork: run `npm run fork`, then `npm run e2e`.
  * Uses throwaway keys in a temp KLOOK_HOME, deploys a fresh desk, and asserts every on-chain outcome: a routine trade
- * through SwapRouter02 and one along a Universal Router route (the Uniswap API's when UNISWAP_API_KEY is exported,
- * else one built locally), early owner approval, owner cancel, recovery veto, a withdrawal released after the time
- * lock, and seven attacks that must all be rejected. Exits non-zero on the first surprise.
+ * through SwapRouter02 and one along a Universal Router route built locally (the fork's tokens exist only on the fork,
+ * so the Uniswap API cannot route them; `npm run uniswap:check` covers API routes on a Base mainnet fork), early owner
+ * approval, owner cancel, recovery veto, a withdrawal released after the time lock, and seven attacks that must all be
+ * rejected. Exits non-zero on the first surprise.
  */
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,10 +55,9 @@ async function main() {
   const routine = await executeRoutine(desk, dep, await buildSwap(desk, dep, "buy", 5, intent("routine")));
   expect(statusOf(routine).join() === String(TxStatus.COMPLETED) && routine.trade !== null, "$5 buy COMPLETED through the sentinel gate");
 
-  const source = process.env.UNISWAP_API_KEY ? "api" : "local";
-  console.log(`routine trade along a Universal Router route (${source === "api" ? "Uniswap API" : "built locally"})`);
+  console.log("routine trade along a Universal Router route (built locally)");
   const sell = await buildSwap(desk, dep, "sell", 5, intent("routed"));
-  const route = await buildRoute(desk, dep, sell, source);
+  const route = await buildRoute(desk, dep, sell, "local");
   const routed = await executeRoutine(desk, dep, sell, route);
   expect(
     statusOf(routed).join() === String(TxStatus.COMPLETED) && routed.trade !== null && routed.trade.amountOut > 0n,

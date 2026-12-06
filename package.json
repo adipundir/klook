@@ -13,7 +13,9 @@
     "contracts:test": "cd contracts && forge test",
     "skill:build": "npm run contracts:build && node scripts/build-skill.mjs",
     "e2e": "tsx scripts/e2e.ts",
-    "fork": "anvil --fork-url https://sepolia.base.org --chain-id 84532 --port 8545 --compute-units-per-second 300 --retries 10 --fork-retry-backoff 1000"
+    "fork": "anvil --fork-url https://sepolia.base.org --chain-id 84532 --port 8545 --compute-units-per-second 300 --retries 10 --fork-retry-backoff 1000",
+    "fork:base": "anvil --fork-url https://mainnet.base.org --chain-id 8453 --port 8546 --compute-units-per-second 300 --retries 10 --fork-retry-backoff 1000",
+    "uniswap:check": "tsx scripts/uniswap-fork.ts"
   },
   "dependencies": {
     "@bloxchain/contracts": "2.0.0",
