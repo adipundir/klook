@@ -13,7 +13,7 @@ allowed-tools:
 
 # klook desk
 
-Run every command as `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" <command>`, from any folder: the script ships with this skill and needs only Node 22+. Keys, setup state and trade intents live in `~/.klook`.
+Run every command as `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" <command>`, from any folder: the script ships with this skill and needs only Node 22+. Outside Claude Code, `${CLAUDE_SKILL_DIR}` is the folder holding this SKILL.md. Keys, setup state and trade intents live in `~/.klook`.
 
 ## Hard rules
 
@@ -41,7 +41,8 @@ Run every command as `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" <command
 4. If `pool.deviationPct` is beyond ±1%, run `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" sync-price` (testnet stand-in for arbitrage) and read signals again.
 5. Decide with the playbook below. Doing nothing is the default.
 6. Act: `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" trade --side buy|sell --usd <amount> --thesis "<signals -> decision>" --sources "<url>,<url>"`.
-   - With `UNISWAP_API_KEY` set, a routine trade takes the Uniswap API's route through the Universal Router; TradeGuard funds the router and checks on-chain that the account received at least the oracle floor. If the API cannot route, the CLI says so and trades through SwapRouter02 instead.
+   - With `UNISWAP_API_KEY` set, a routine trade takes the Uniswap API's route through the Universal Router; TradeGuard funds the router and checks on-chain that the account received at least the oracle floor. If the API cannot route, the CLI says so and trades through SwapRouter02 instead. The API does not route Base Sepolia pairs today, so on testnet expect that fallback.
+   - `status` prints the active routing. `routing SwapRouter02 (this desk predates routed swaps)` means the desk was set up before routed swaps and always trades through SwapRouter02; `setup --new` builds a desk that has them.
    - `--route direct` forces SwapRouter02; `--route local` builds a one-hop Universal Router route without the API.
 7. Report the decision, the evidence with links, the route the CLI printed, the explorer link, the record status (`COMPLETED`, `FAILED`, or a held request id) and the remaining budget.
 
@@ -49,7 +50,7 @@ Run every command as `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" <command
 
 Look outside the chain before every decision, in this order:
 
-1. **Prediction markets (Polymarket).** `signals` already carries `predictionMarket`; `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" markets` prints the same read with the full strike ladder.
+1. **Prediction markets (Polymarket).** `signals` already carries `predictionMarket`; `node "${CLAUDE_SKILL_DIR}/scripts/klook-desk.mjs" markets` prints the same read with the full strike ladder. `predictionMarket` is null when the Polymarket read failed: run `markets` before deciding, and treat the crowd as neutral if that fails too.
    - `upDown1h.pUp`: the crowd's probability that ETH closes the current hour above its open. Check `minutesLeft`: late in the hour it mostly reflects the move already made.
    - `ladder.pAboveSpot`: the crowd's probability that ETH settles above the current Chainlink price at `ladder.resolvesAt`.
    - `ladder.impliedMedianUsd` and `medianVsSpotPct`: the price the crowd gives even odds at resolution, against spot.
@@ -69,12 +70,12 @@ How to use what you find:
 |---|---|
 | `oracle.change1hPct`, `oracle.change15mPct` | Momentum. Both above +0.5%: lean buy. Both below -0.5%: lean sell. Mixed: no momentum view. |
 | `oracle.realizedVol1hPct` | Risk. Under 1%: size $10. 1-3%: size $5. Over 3%: no trade. |
-| `predictionMarket.ladder.pAboveSpot`, `predictionMarket.upDown1h.pUp` | Crowd view. At or above 0.60 confirms a buy lean; at or below 0.40 confirms a sell lean; in between is neutral. Never trade on odds alone. |
+| `predictionMarket.ladder.pAboveSpot`, `predictionMarket.upDown1h.pUp` | Crowd view. At or above 0.60 confirms a buy lean; at or below 0.40 confirms a sell lean; in between is neutral. One confirming and the other neutral still confirms; one confirming and the other pointing the opposite way is neutral. Ignore `pUp` with under 15 minutes left in the hour. Never trade on odds alone. |
 | `uniswap.vsOraclePct`, `uniswap.spreadPct` | The real Uniswap market (Base mainnet, via the Uniswap Trading API) against the oracle. Above +0.5%: the market is ahead of the oracle, which confirms a buy lean; below -0.5% confirms a sell lean. A spread over 0.5% means thin liquidity: halve the size. Null without `UNISWAP_API_KEY`. |
-| `sentiment.fearGreed` | Contrarian only at extremes. Under 20 and exposure under 60%: small buy. Over 80 and exposure over 40%: small sell. |
+| `sentiment.fearGreed` | Contrarian only at extremes. Under 20 and exposure under 60%: a $5 buy. Over 80 and exposure over 40%: a $5 sell. |
 | fomo boards | Risk appetite only. Never a reason to trade by itself. |
 | News (web) | Veto only, as above. |
-| `desk.ethExposurePct` | Inventory. Outside 30-70%: rebalance toward 50% with a routine-size trade, ahead of other signals. |
+| `desk.ethExposurePct` | Inventory. Outside 30-70%: rebalance toward 50% with a trade sized by volatility (above), ahead of other signals. |
 | `desk.remainingDailyUsd`, `desk.routineCapUsd` | Hard ceilings: size at most min(routine cap, remaining budget). |
 
 Trade when momentum and the crowd agree and no veto applies. When signals disagree, do not trade. Never split one decision into several routine trades to get around the routine cap.

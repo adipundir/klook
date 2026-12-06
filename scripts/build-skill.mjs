@@ -57,7 +57,7 @@ let skill = readFileSync(path.join(root, ".claude", "skills", "klook-desk", "SKI
 skill = replaceExactly(
   skill,
   "Run everything from the repo root with `npm run desk -- <command>`. Add `--network base-sepolia-fork` to rehearse on a local fork started with `npm run fork`.",
-  `Run every command as \`${COMMAND} <command>\`, from any folder: the script ships with this skill and needs only Node 22+. Keys, setup state and trade intents live in \`~/.klook\`.`,
+  `Run every command as \`${COMMAND} <command>\`, from any folder: the script ships with this skill and needs only Node 22+. Outside Claude Code, \`\${CLAUDE_SKILL_DIR}\` is the folder holding this SKILL.md. Keys, setup state and trade intents live in \`~/.klook\`.`,
   1,
 );
 skill = replaceExactly(skill, "`npm run contracts:build` (Foundry), then `npm run desk -- setup`", `\`${COMMAND} setup\``, 1);
