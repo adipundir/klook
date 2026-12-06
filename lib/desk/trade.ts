@@ -9,22 +9,28 @@ import {
 import { ALL_ERROR_ABI } from "@bloxchain/sdk/abi";
 import {
   BaseError,
+  concatHex,
   decodeAbiParameters,
   decodeErrorResult,
   encodeAbiParameters,
   encodeFunctionData,
+  encodePacked,
   erc20Abi,
   formatUnits,
+  getAddress,
+  hexToBigInt,
+  hexToBytes,
   keccak256,
   parseAbiParameters,
   parseEventLogs,
+  slice,
   stringToHex,
   type Abi,
   type Address,
   type Hex,
   type TransactionReceipt,
 } from "viem";
-import { mockErc20Abi, pqGateAbi, tradeGuardAbi } from "../abis";
+import { mockErc20Abi, pqGateAbi, tradeGuardAbi, universalRouterAbi } from "../abis";
 import type { Deployment, GateRole, TokenInfo } from "../deployments";
 import {
   accountCall,
@@ -42,14 +48,37 @@ import { deskPath } from "./home";
 import { gateKey, keyFromSeed, signForGate, type MldsaKey } from "./pq";
 import { snapshotHash, type SignalSnapshot } from "./signals";
 import { POOL_FEE, ethUsd8FromSqrtPrice, oracleEthUsd, poolState, quoteExactIn } from "./uniswap";
+import { UniswapApiError, uniswapRoute } from "./uniswap-api";
 
 const SWAP_PARAMS = parseAbiParameters("address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash");
+const ROUTED_PARAMS = parseAbiParameters(
+  "address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash, bytes commands, bytes[] inputs, uint256 deadline",
+);
 const SWAP_GAS = 700_000n;
+const ROUTED_GAS = 1_000_000n;
 const MAX_POOL_DEVIATION_BPS = 100n;
 const SENTINEL_MAX_TRADES_PER_HOUR = 6;
+/** Minimum output the agent asks of a route, below its quote; TradeGuard still raises it to the oracle floor. */
+const ROUTE_SLIPPAGE_BPS = 50n;
+
+/** Universal Router conventions: "spend the router's whole balance", and its alias for itself as a recipient. */
+const CONTRACT_BALANCE = 1n << 255n;
+const ROUTER_SELF = "0x0000000000000000000000000000000000000002";
+/** Universal Router commands a desk route may contain: swaps, sweeps to the account, balance checks. */
+const ROUTE_COMMANDS: Record<number, string> = {
+  0x00: "V3_SWAP_EXACT_IN",
+  0x04: "SWEEP",
+  0x08: "V2_SWAP_EXACT_IN",
+  0x0e: "BALANCE_CHECK_ERC20",
+  0x10: "V4_SWAP",
+};
+/** Universal Router 2.1 V3_SWAP_EXACT_IN input. */
+const V3_EXACT_IN = parseAbiParameters(
+  "address recipient, uint256 amountIn, uint256 amountOutMin, bytes path, bool payerIsUser, uint256[] minHopPriceX36",
+);
 
 /** Every revert the desk can hit, for readable reasons. */
-const ERRORS_ABI = [...ALL_ERROR_ABI, ...tradeGuardAbi, ...pqGateAbi].filter((item) => item.type === "error") as Abi;
+const ERRORS_ABI = [...ALL_ERROR_ABI, ...tradeGuardAbi, ...pqGateAbi, ...universalRouterAbi].filter((item) => item.type === "error") as Abi;
 
 export type Side = "buy" | "sell";
 
@@ -104,20 +133,87 @@ export async function buildSwap(desk: Desk, dep: Deployment, side: Side, usd: nu
 const encodeSwap = (s: SwapArgs): Hex =>
   encodeAbiParameters(SWAP_PARAMS, [s.tokenIn.address, s.tokenOut.address, POOL_FEE, s.amountIn, s.minAmountOut, s.intentHash]);
 
+// ============ Routes (Uniswap API) ============
+
+export type RouteSource = "api" | "local";
+
+/** A Universal Router route for a routine trade: the Uniswap API's, or one hop through the desk's own pool. */
+export interface Route {
+  source: RouteSource;
+  commands: Hex;
+  inputs: readonly Hex[];
+  deadline: bigint;
+  /** Output the route was quoted at: the API's quote, or QuoterV2's for a local route. */
+  quotedOut: bigint;
+  label: string;
+  requestId?: string;
+}
+
+/** Whether the desk's TradeGuard has the routed path (desks set up before it only swap through SwapRouter02). */
+export async function routedSupported(desk: Desk, dep: Deployment): Promise<boolean> {
+  try {
+    await desk.client.readContract({ address: dep.tradeGuard, abi: tradeGuardAbi, functionName: "universalRouter" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One V3 hop through the desk's pool, paid from the router's balance to `recipient`: the API route's local stand-in. */
+export function localRoute(dep: Deployment, swap: SwapArgs, deadline: bigint, quotedOut: bigint, recipient: Address = dep.account): Route {
+  const path = encodePacked(["address", "uint24", "address"], [swap.tokenIn.address, POOL_FEE, swap.tokenOut.address]);
+  return {
+    source: "local",
+    commands: "0x00",
+    inputs: [encodeAbiParameters(V3_EXACT_IN, [recipient, CONTRACT_BALANCE, 0n, path, false, []])],
+    deadline,
+    quotedOut,
+    label: `v3 ${POOL_FEE / 10_000}% (built locally)`,
+  };
+}
+
+/** The route for a routine trade: the Uniswap API's best route (needs UNISWAP_API_KEY), or one hop through the desk's pool. */
+export async function buildRoute(desk: Desk, dep: Deployment, swap: SwapArgs, source: RouteSource): Promise<Route> {
+  if (source === "local") {
+    const [block, quotedOut] = await Promise.all([
+      desk.client.getBlock(),
+      quoteExactIn(desk, swap.tokenIn.address, swap.tokenOut.address, swap.amountIn),
+    ]);
+    return localRoute(dep, swap, block.timestamp + 600n, quotedOut);
+  }
+  const [api, router] = await Promise.all([
+    uniswapRoute({
+      chainId: desk.chain.id,
+      tokenIn: swap.tokenIn.address,
+      tokenOut: swap.tokenOut.address,
+      amountIn: swap.amountIn,
+      swapper: dep.account,
+      slippageBps: Number(ROUTE_SLIPPAGE_BPS),
+    }),
+    desk.client.readContract({ address: dep.tradeGuard, abi: tradeGuardAbi, functionName: "universalRouter" }),
+  ]);
+  if (api.to.toLowerCase() !== router.toLowerCase()) throw new UniswapApiError(`Uniswap API routed through ${api.to}; TradeGuard pays only ${router}`);
+  return { source: "api", ...api };
+}
+
+const encodeRouted = (s: SwapArgs, r: Route): Hex =>
+  encodeAbiParameters(ROUTED_PARAMS, [s.tokenIn.address, s.tokenOut.address, s.amountIn, s.minAmountOut, s.intentHash, r.commands, r.inputs, r.deadline]);
+
 // ============ Agent ============
 
-/** The agent's whole authority: sign a one-signature request for TradeGuard.swap. */
-export function agentSignSwap(desk: Desk, dep: Deployment, swap: SwapArgs): Promise<MetaTransaction> {
+/** The agent's whole authority: sign a one-signature request for TradeGuard.swap, or swapRouted along `route`. */
+export function agentSignSwap(desk: Desk, dep: Deployment, swap: SwapArgs, route?: Route): Promise<MetaTransaction> {
+  const fn = route ? "swapRouted" : "swap";
   return signNewMetaTx(desk, {
     account: dep.account,
     signer: desk.agent,
     handlerSelector: GC_SEL.REQUEST_AND_APPROVE_EXECUTION_SELECTOR as Hex,
     action: TxAction.SIGN_META_REQUEST_AND_APPROVE,
     target: dep.tradeGuard,
-    operationType: operationOf("swap"),
-    executionSelector: selectorOf("swap"),
-    executionParams: encodeSwap(swap),
-    gasLimit: SWAP_GAS,
+    operationType: operationOf(fn),
+    executionSelector: selectorOf(fn),
+    executionParams: route ? encodeRouted(swap, route) : encodeSwap(swap),
+    gasLimit: route ? ROUTED_GAS : SWAP_GAS,
   });
 }
 
@@ -138,6 +234,36 @@ function sentinelRecord(): void {
 }
 
 /**
+ * Structural checks on a route before the sentinel co-signs: only swaps, sweeps and balance checks, nothing that may
+ * fail silently, no pulls from a payer, and every payout to the account (or to the router, for a next hop). TradeGuard
+ * still checks the outcome on-chain; this refuses an obviously wrong route before it costs gas.
+ */
+function checkRoute(dep: Deployment, commands: Hex, inputs: readonly Hex[], deadline: bigint, now: bigint): string {
+  if (deadline <= now) throw new SentinelRefusal(`route deadline ${deadline} has passed`);
+  if (deadline > now + 3_600n) throw new SentinelRefusal("route deadline is more than an hour out");
+  const steps = hexToBytes(commands);
+  if (steps.length === 0 || steps.length !== inputs.length) throw new SentinelRefusal("route is empty, or its commands and inputs differ in length");
+  const account = dep.account.toLowerCase();
+  const names = Array.from(steps, (command, i) => {
+    if (command & 0x80) throw new SentinelRefusal(`route step ${i} is allowed to fail`);
+    const name = ROUTE_COMMANDS[command];
+    if (!name) throw new SentinelRefusal(`route step ${i} is command 0x${command.toString(16)}, not a swap, sweep or balance check`);
+    const input = inputs[i] as Hex;
+    if (command === 0x00 || command === 0x08) {
+      // V3/V2 exact-in: (recipient, amountIn, amountOutMin, path, payerIsUser, ...).
+      const recipient = getAddress(slice(input, 12, 32)).toLowerCase();
+      if (hexToBigInt(slice(input, 128, 160)) !== 0n) throw new SentinelRefusal(`route step ${i} pulls from the payer instead of the router`);
+      if (recipient !== account && recipient !== ROUTER_SELF) throw new SentinelRefusal(`route step ${i} pays ${recipient}, not the account`);
+    } else if (command === 0x04) {
+      const [token, recipient] = decodeAbiParameters(parseAbiParameters("address, address, uint256"), input);
+      if (recipient.toLowerCase() !== account) throw new SentinelRefusal(`route step ${i} sweeps ${token} to ${recipient}, not the account`);
+    }
+    return name;
+  });
+  return names.join(" → ");
+}
+
+/**
  * Deterministic risk check the sentinel runs before it will co-sign with its ML-DSA key.
  * It re-derives everything from the signed bytes and the chain; it trusts nothing the agent says.
  */
@@ -145,12 +271,24 @@ export async function sentinelReview(desk: Desk, dep: Deployment, signed: MetaTr
   const notes: string[] = [];
   const params = signed.txRecord.params;
   if (params.target.toLowerCase() !== dep.tradeGuard.toLowerCase()) throw new SentinelRefusal(`target ${params.target} is not TradeGuard`);
-  if (params.executionSelector.toLowerCase() !== selectorOf("swap")) throw new SentinelRefusal(`selector ${params.executionSelector} is not swap`);
   if (params.requester.toLowerCase() !== dep.actors.agent.toLowerCase()) throw new SentinelRefusal(`requester ${params.requester} is not the agent`);
-  const [tokenIn, tokenOut, fee, amountIn, minAmountOut] = decodeAbiParameters(SWAP_PARAMS, params.executionParams);
+  const selector = params.executionSelector.toLowerCase();
+  let trade: { tokenIn: Address; tokenOut: Address; amountIn: bigint; minAmountOut: bigint };
+  if (selector === selectorOf("swap")) {
+    const [tokenIn, tokenOut, fee, amountIn, minAmountOut] = decodeAbiParameters(SWAP_PARAMS, params.executionParams);
+    if (fee !== POOL_FEE) throw new SentinelRefusal(`fee tier ${fee}`);
+    trade = { tokenIn, tokenOut, amountIn, minAmountOut };
+  } else if (selector === selectorOf("swapRouted")) {
+    const [tokenIn, tokenOut, amountIn, minAmountOut, , commands, inputs, deadline] = decodeAbiParameters(ROUTED_PARAMS, params.executionParams);
+    const { timestamp } = await desk.client.getBlock();
+    notes.push(`route ${checkRoute(dep, commands, inputs, deadline, timestamp)}`);
+    trade = { tokenIn, tokenOut, amountIn, minAmountOut };
+  } else {
+    throw new SentinelRefusal(`selector ${params.executionSelector} is not swap or swapRouted`);
+  }
+  const { tokenIn, tokenOut, amountIn, minAmountOut } = trade;
   const known = [dep.tokens.usd.address, dep.tokens.eth.address].map((a) => a.toLowerCase());
   if (!known.includes(tokenIn.toLowerCase()) || !known.includes(tokenOut.toLowerCase())) throw new SentinelRefusal("unknown token");
-  if (fee !== POOL_FEE) throw new SentinelRefusal(`fee tier ${fee}`);
 
   const [quote, limits, remaining] = await Promise.all([
     desk.client.readContract({ address: dep.tradeGuard, abi: tradeGuardAbi, functionName: "quote", args: [tokenIn, tokenOut, amountIn] }),
@@ -173,13 +311,7 @@ export async function sentinelReview(desk: Desk, dep: Deployment, signed: MetaTr
 
   // Dry-run the exact call the account will make.
   try {
-    await desk.client.simulateContract({
-      address: dep.tradeGuard,
-      abi: tradeGuardAbi,
-      functionName: "swap",
-      args: decodeAbiParameters(SWAP_PARAMS, params.executionParams),
-      account: dep.account,
-    });
+    await desk.client.call({ account: dep.account, to: dep.tradeGuard, data: concatHex([params.executionSelector, params.executionParams]) });
   } catch (error) {
     throw new SentinelRefusal(`simulation reverts: ${revertReason(error)}`);
   }
@@ -235,9 +367,13 @@ async function viaDeskGate(
 export const relay = (desk: Desk, dep: Deployment, call: Hex, opts: { force?: boolean; key?: MldsaKey } = {}) =>
   viaDeskGate(desk, dep, "sentinel", call, opts);
 
-/** Routine path: agent signs, sentinel reviews and co-signs, gate verifies ML-DSA-44 on-chain, account executes. */
-export async function executeRoutine(desk: Desk, dep: Deployment, swap: SwapArgs) {
-  const signed = await agentSignSwap(desk, dep, swap);
+/**
+ * Routine path: agent signs, sentinel reviews and co-signs, gate verifies ML-DSA-44 on-chain, account executes. With a
+ * route, the agent asks for at least the route's quote less ROUTE_SLIPPAGE_BPS and TradeGuard checks the outcome.
+ */
+export async function executeRoutine(desk: Desk, dep: Deployment, swap: SwapArgs, route?: Route) {
+  const args = route ? { ...swap, minAmountOut: (route.quotedOut * (10_000n - ROUTE_SLIPPAGE_BPS)) / 10_000n } : swap;
+  const signed = await agentSignSwap(desk, dep, args, route);
   const notes = await sentinelReview(desk, dep, signed);
   const executed = await relay(desk, dep, accountCall("requestAndApproveExecution", signed));
   sentinelRecord();
@@ -367,7 +503,7 @@ export async function replayReason(desk: Desk, tx: { from: Address; to: Address;
 
 // ============ Attacks: each must be rejected on-chain, not by our own off-chain checks ============
 
-export const ATTACKS = ["agent-direct", "drain", "oversize", "forged-pq", "funder-takeover", "forged-owner"] as const;
+export const ATTACKS = ["agent-direct", "drain", "oversize", "bad-route", "forged-pq", "funder-takeover", "forged-owner"] as const;
 export type Attack = (typeof ATTACKS)[number];
 
 export interface AttackResult {
@@ -458,6 +594,27 @@ export async function runAttack(desk: Desk, dep: Deployment, attack: Attack, att
       return {
         attack,
         story: `agent signs a $${usd} swap (10x routine cap); compromised sentinel co-signs`,
+        hash: executed.hash,
+        url: executed.url,
+        minedStatus: executed.status,
+        rejectedBy: `TradeGuard: ${reason}; Bloxchain records the request as ${executed.outcomes.map((o) => o.statusName).join(", ") || "?"}`,
+        outcomes: executed.outcomes,
+      };
+    }
+    case "bad-route": {
+      // A poisoned route (a tampered API response, or an injected agent) pays the output to the attacker, and the
+      // sentinel is assumed compromised too. TradeGuard measures what the account received and reverts.
+      if (!(await routedSupported(desk, dep))) throw new Error("this desk's TradeGuard predates routed swaps; set up a new desk");
+      const swap = await buildSwap(desk, dep, "buy", routineUsd, keccak256(stringToHex("attack:bad-route")));
+      const { timestamp } = await desk.client.getBlock();
+      const route = localRoute(dep, swap, timestamp + 600n, swap.minAmountOut, attacker);
+      const signed = await agentSignSwap(desk, dep, swap, route);
+      const executed = await relay(desk, dep, accountCall("requestAndApproveExecution", signed), { force: true });
+      const params = signed.txRecord.params;
+      const reason = await replayReason(desk, { from: dep.account, to: dep.tradeGuard, data: concatHex([params.executionSelector, params.executionParams]) });
+      return {
+        attack,
+        story: `a poisoned Universal Router route pays the $${routineUsd} swap's output to ${attacker}; compromised sentinel co-signs`,
         hash: executed.hash,
         url: executed.url,
         minedStatus: executed.status,

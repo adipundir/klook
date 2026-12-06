@@ -174,6 +174,7 @@ export async function setup(desk: Desk, log: Log): Promise<Deployment> {
     const guard = await deployArtifact(desk, "TradeGuard", [
       account,
       desk.network.uniswap.swapRouter02,
+      desk.network.uniswap.universalRouter,
       DEFAULT_LIMITS,
       [
         { token: tokens.usd.address, feed: "0x0000000000000000000000000000000000000000" },
@@ -187,7 +188,7 @@ export async function setup(desk: Desk, log: Log): Promise<Deployment> {
   const tradeGuard = need(state.tradeGuard, "tradeGuard");
   const tokenAddresses = [tokens.usd.address, tokens.eth.address];
 
-  await step(state, desk, "guard batch: register swap/swapLarge/approve, whitelist TradeGuard and tokens", log, async () => {
+  await step(state, desk, "guard batch: register swap/swapRouted/swapLarge/approve, whitelist TradeGuard and tokens", log, async () => {
     state.txs.guardBatch = await submitGuardBatch(desk, account, gates, guardActions(desk, tradeGuard, tokenAddresses));
   });
   await step(state, desk, `role batch: create ${TRADER_ROLE_NAME}, add agent, grant owner/recovery/broadcaster steps`, log, async () => {

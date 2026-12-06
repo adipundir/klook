@@ -66,6 +66,8 @@ export function ensureKeys(): string[] {
         "RPC_URL=https://sepolia.base.org",
         "# Optional: a free fomoapi.io key enables `fomo` social signals.",
         "# FOMO_API_KEY=",
+        "# Optional: a free Uniswap API key (developers.uniswap.org/dashboard) routes routine trades through the Uniswap API.",
+        "# UNISWAP_API_KEY=",
       ];
   const added: string[] = [];
   for (const name of KEY_NAMES) {

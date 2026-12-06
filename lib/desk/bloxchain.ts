@@ -70,6 +70,7 @@ interface Grant {
 /** Every grant the desk needs, in the order the role batch applies them. */
 export function deskGrants(): Grant[] {
   const swap = selectorOf("swap");
+  const swapRouted = selectorOf("swapRouted");
   const swapLarge = selectorOf("swapLarge");
   const approve = selectorOf("approve");
   const raa = GC_SEL.REQUEST_AND_APPROVE_EXECUTION_SELECTOR as Hex;
@@ -81,12 +82,13 @@ export function deskGrants(): Grant[] {
   const broadcaster = EngineBlox.BROADCASTER_ROLE as Hex;
   const timeDelay = [TxAction.EXECUTE_TIME_DELAY_REQUEST, TxAction.EXECUTE_TIME_DELAY_APPROVE, TxAction.EXECUTE_TIME_DELAY_CANCEL];
   return [
-    // Agent (ECDSA): one signature on swap; swapLarge only as a held request. It also signs the early approval of a
-    // held request, which lands only through the owner gate, so it needs the owner's ML-DSA-44 signature too.
+    // Agent (ECDSA): one signature on swap or swapRouted; swapLarge only as a held request. It also signs the early
+    // approval of a held request, which lands only through the owner gate, so it needs the owner's ML-DSA-44 signature too.
     { role: TRADER_ROLE, selector: raa, actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE], handlers: [raa] },
     { role: TRADER_ROLE, selector: ewt, actions: [TxAction.EXECUTE_TIME_DELAY_REQUEST], handlers: [ewt] },
     { role: TRADER_ROLE, selector: approveMeta, actions: [TxAction.SIGN_META_APPROVE], handlers: [approveMeta] },
     { role: TRADER_ROLE, selector: swap, actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE], handlers: [swap] },
+    { role: TRADER_ROLE, selector: swapRouted, actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE], handlers: [swapRouted] },
     {
       role: TRADER_ROLE,
       selector: swapLarge,
@@ -114,6 +116,12 @@ export function deskGrants(): Grant[] {
     },
     // Broadcasters (the sentinel gate and the owner gate) submit what the signers authorised.
     { role: broadcaster, selector: swap, actions: [TxAction.EXECUTE_META_REQUEST_AND_APPROVE], handlers: [swap] },
+    {
+      role: broadcaster,
+      selector: swapRouted,
+      actions: [TxAction.EXECUTE_META_REQUEST_AND_APPROVE],
+      handlers: [swapRouted],
+    },
     { role: broadcaster, selector: approve, actions: [TxAction.EXECUTE_META_REQUEST_AND_APPROVE], handlers: [approve] },
     { role: broadcaster, selector: swapLarge, actions: [TxAction.EXECUTE_META_APPROVE], handlers: [swapLarge] },
   ];
@@ -441,9 +449,11 @@ export function guardActions(desk: Desk, tradeGuard: Address, tokens: Address[])
   });
   return [
     register("swap"),
+    register("swapRouted"),
     register("swapLarge"),
     register("approve"),
     whitelist(selectorOf("swap"), tradeGuard),
+    whitelist(selectorOf("swapRouted"), tradeGuard),
     whitelist(selectorOf("swapLarge"), tradeGuard),
     ...tokens.map((token) => whitelist(selectorOf("approve"), token)),
     ...tokens.map((token) => whitelist(ERC20_TRANSFER_SELECTOR, token)),
@@ -479,6 +489,14 @@ export async function assertDeskReady(desk: Desk, account: Address, readAs: Addr
   const checks = [
     {
       selector: selectorOf("swap"),
+      targets: [tradeGuard],
+      roles: [
+        { role: TRADER_ROLE, actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE] },
+        { role: broadcaster, actions: [TxAction.EXECUTE_META_REQUEST_AND_APPROVE] },
+      ],
+    },
+    {
+      selector: selectorOf("swapRouted"),
       targets: [tradeGuard],
       roles: [
         { role: TRADER_ROLE, actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE] },

@@ -4,11 +4,13 @@ import { erc20Abi, parseAbi } from "viem";
 export const tradeGuardAbi = parseAbi([
   "struct Limits { uint256 routineCapUsd; uint256 largeCapUsd; uint256 dailyCapUsd; uint16 maxSlippageBps; uint32 maxOracleAge; }",
   "struct AssetConfig { address token; address feed; }",
-  "constructor(address account_, address router_, Limits limits_, AssetConfig[] assets_, uint24[] feeTiers_)",
+  "constructor(address account_, address router_, address universalRouter_, Limits limits_, AssetConfig[] assets_, uint24[] feeTiers_)",
   "function account() view returns (address)",
   "function router() view returns (address)",
+  "function universalRouter() view returns (address)",
   "function swap(address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash) returns (uint256 amountOut)",
   "function swapLarge(address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash) returns (uint256 amountOut)",
+  "function swapRouted(address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash, bytes commands, bytes[] inputs, uint256 deadline) returns (uint256 amountOut)",
   "function setLimits(Limits limits_)",
   "function setAsset(address token, bool allowed, address feed)",
   "function setFeeTier(uint24 fee, bool allowed)",
@@ -33,6 +35,8 @@ export const tradeGuardAbi = parseAbi([
   "error DailyCapExceeded(uint256 wouldSpendUsd, uint256 capUsd)",
   "error StaleOracle(address feed, uint256 updatedAt)",
   "error BadOracleAnswer(address feed, int256 answer)",
+  "error RouteLeftInput(uint256 leftover)",
+  "error InsufficientOutput(uint256 amountOut, uint256 minAmountOut)",
 ]);
 
 /** The account's only broadcaster after setup: forwards a call only with a valid ML-DSA-44 signature. */
@@ -65,6 +69,17 @@ export const chainlinkFeedAbi = parseAbi([
 export const swapRouter02Abi = parseAbi([
   "struct ExactInputSingleParams { address tokenIn; address tokenOut; uint24 fee; address recipient; uint256 amountIn; uint256 amountOutMinimum; uint160 sqrtPriceLimitX96; }",
   "function exactInputSingle(ExactInputSingleParams params) payable returns (uint256 amountOut)",
+]);
+
+/** Uniswap Universal Router: the routed path's calldata is `execute(commands, inputs, deadline)`. */
+export const universalRouterAbi = parseAbi([
+  "function execute(bytes commands, bytes[] inputs, uint256 deadline) payable",
+  "error TransactionDeadlinePassed()",
+  "error V3TooLittleReceived()",
+  "error V2TooLittleReceived()",
+  "error InsufficientToken()",
+  "error InsufficientBalance()",
+  "error SliceOutOfBounds()",
 ]);
 
 export const quoterV2Abi = parseAbi([

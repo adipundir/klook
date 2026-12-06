@@ -12,6 +12,8 @@ export interface NetworkConfig {
     swapRouter02: Address;
     quoterV2: Address;
     positionManager: Address;
+    /** Universal Router the Uniswap API targets on this chain; TradeGuard's routed path pays into it. */
+    universalRouter: Address;
   };
   chainlinkEthUsd: Address;
 }
@@ -21,6 +23,7 @@ const baseSepoliaUniswap = {
   swapRouter02: "0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4",
   quoterV2: "0xC5290058841028F1614F3A6F0F5816cAd0df5E27",
   positionManager: "0x27F971cb582BF9E50F397e4d29a5C7A34f11faA2",
+  universalRouter: "0x8702463e73f74d0b6765aBceb314Ef07aCb92650",
 } as const satisfies NetworkConfig["uniswap"];
 
 export const NETWORKS: Record<NetworkName, NetworkConfig> = {

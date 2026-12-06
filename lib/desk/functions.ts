@@ -15,6 +15,12 @@ export const DESK_FUNCTIONS = {
     operation: "KLOOK_SWAP",
     actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE, TxAction.EXECUTE_META_REQUEST_AND_APPROVE],
   },
+  /** Routine trade along a Universal Router route the Uniswap API built; TradeGuard checks the outcome. */
+  swapRouted: {
+    signature: "swapRouted(address,address,uint256,uint256,bytes32,bytes,bytes[],uint256)",
+    operation: "KLOOK_SWAP_ROUTED",
+    actions: [TxAction.SIGN_META_REQUEST_AND_APPROVE, TxAction.EXECUTE_META_REQUEST_AND_APPROVE],
+  },
   swapLarge: {
     signature: "swapLarge(address,address,uint24,uint256,uint256,bytes32)",
     operation: "KLOOK_SWAP_LARGE",

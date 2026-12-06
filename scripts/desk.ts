@@ -23,6 +23,7 @@ import {
   ATTACKS,
   SentinelRefusal,
   approveLarge,
+  buildRoute,
   buildSwap,
   cancelLarge,
   executeRoutine,
@@ -31,12 +32,16 @@ import {
   requestLarge,
   requestWithdrawal,
   revertReason,
+  routedSupported,
   runAttack,
   statusName,
   type Attack,
+  type Route,
   type Side,
+  type SwapArgs,
 } from "../lib/desk/trade";
 import { syncPoolToOracle } from "../lib/desk/uniswap";
+import { UniswapApiError, uniswapApiKey } from "../lib/desk/uniswap-api";
 import { FOMO_BOARDS, fomoBoard, isFomoBoard, polymarketEth } from "../lib/desk/web";
 
 const isAttack = (value: string): value is Attack => (ATTACKS as readonly string[]).includes(value);
@@ -62,6 +67,28 @@ function parseArgs(argv: string[]) {
 
 const usd8 = (value: bigint) => `$${Number(formatUnits(value, 8)).toFixed(2)}`;
 const short = (hex: string) => `${hex.slice(0, 10)}…${hex.slice(-6)}`;
+
+/**
+ * Route for a routine trade: `--route` when given (api, local or direct); otherwise the Uniswap API when the desk has
+ * the routed path and a key is set, falling back to SwapRouter02 if the API cannot route it. Null means SwapRouter02.
+ */
+async function chooseRoute(desk: Desk, dep: Deployment, swap: SwapArgs, flag: string | undefined): Promise<Route | null> {
+  if (flag === "direct") return null;
+  if (flag !== undefined && flag !== "api" && flag !== "local") throw new Error("--route must be api, local or direct");
+  const routed = await routedSupported(desk, dep);
+  if (flag) {
+    if (!routed) throw new Error("this desk's TradeGuard predates routed swaps; use --route direct or set up a new desk");
+    return buildRoute(desk, dep, swap, flag);
+  }
+  if (!routed || !uniswapApiKey()) return null;
+  try {
+    return await buildRoute(desk, dep, swap, "api");
+  } catch (error) {
+    if (!(error instanceof UniswapApiError)) throw error;
+    console.log(`${error.message}; trading through SwapRouter02 instead`);
+    return null;
+  }
+}
 
 async function printStatus(desk: Desk, dep: Deployment) {
   const reader = guardReader(desk, dep.account, dep.gates.owner);
@@ -99,6 +126,12 @@ async function printStatus(desk: Desk, dep: Deployment) {
   console.log(`budget left  ${usd8(remaining)} today`);
   console.log(`holdings     ${formatUnits(usdBal, dep.tokens.usd.decimals)} ${dep.tokens.usd.symbol}, ${formatUnits(ethBal, dep.tokens.eth.decimals)} ${dep.tokens.eth.symbol}`);
   console.log(`pq gates     ${roles.map((role, i) => `${role} ${nonces[i]}`).join(", ")} ML-DSA-44 submissions`);
+  const routing = !(await routedSupported(desk, dep))
+    ? "SwapRouter02 (this desk predates routed swaps)"
+    : uniswapApiKey()
+      ? "Uniswap API route via the Universal Router; TradeGuard checks the outcome"
+      : "SwapRouter02; add UNISWAP_API_KEY to route through the Uniswap API";
+  console.log(`routing      ${routing}`);
   console.log(`pending      ${pending.length === 0 ? "none" : ""}`);
   for (const p of pending) {
     console.log(`  #${p.txId} ${statusName(p.status)} release ${new Date(Number(p.releaseTime) * 1000).toISOString()} requester ${p.requester}${p.swap ? ` amountIn ${p.swap.amountIn}` : ""}`);
@@ -120,8 +153,9 @@ async function main() {
   markets                       Polymarket ETH odds: current-hour up/down and the strike ladder vs Chainlink spot
   fomo [${Object.keys(FOMO_BOARDS).join("|")}] [--limit N]
                                 fomo.family social flow via fomoapi.io (needs FOMO_API_KEY in .env.desk)
-  trade --side buy|sell --usd N --thesis "..." [--sources "url1,url2"]
-                                routine size: agent signs -> sentinel ML-DSA-44 co-sign -> sentinel gate -> account
+  trade --side buy|sell --usd N --thesis "..." [--sources "url1,url2"] [--route api|local|direct]
+                                routine size: agent signs -> sentinel ML-DSA-44 co-sign -> sentinel gate -> account,
+                                along a Uniswap API route (default with UNISWAP_API_KEY) that TradeGuard checks on-chain
                                 above routine cap: time-locked request the owner approves or cancels
   pending                       held requests (trades and withdrawals)
   approve <txId>                owner approves a held request with its ML-DSA-44 key (early: agent-signed, owner gate submits)
@@ -218,7 +252,14 @@ options: --network base-sepolia | base-sepolia-fork`);
       if (usd <= routineCap) {
         const swap = await buildSwap(desk, dep, side, usd, intentHash);
         try {
-          const result = await executeRoutine(desk, dep, swap);
+          const route = await chooseRoute(desk, dep, swap, flags.route);
+          if (route) {
+            const quoted = `${formatUnits(route.quotedOut, swap.tokenOut.decimals)} ${swap.tokenOut.symbol}`;
+            console.log(`route ${route.source === "api" ? "Uniswap API" : "local"}: ${route.label}, quoted ${quoted}${route.requestId ? ` (request ${route.requestId})` : ""}`);
+          } else {
+            console.log("route SwapRouter02 exactInputSingle (desk pool)");
+          }
+          const result = await executeRoutine(desk, dep, swap, route ?? undefined);
           for (const note of result.notes) console.log(`sentinel: ${note}`);
           console.log(`routine ${side} $${usd}: ${result.outcomes.map((o) => `record #${o.txId} ${o.statusName}`).join(", ")}`);
           if (result.trade) {
