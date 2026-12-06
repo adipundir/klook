@@ -1,0 +1,14 @@
+{
+  "lib/forge-std": {
+    "tag": {
+      "name": "v1.17.0",
+      "rev": "f3dae6e6ee381f25eb6a246f7da9b85c91a68219"
+    }
+  },
+  "lib/mldsa-solidity": {
+    "tag": {
+      "name": "v1.0.0",
+      "rev": "088fee22dcacfc788fbf79bcc1b62daf4f26a5cf"
+    }
+  }
+}
