@@ -1,37 +1,28 @@
-import { GUARD_CONTROLLER_FUNCTION_SELECTORS as GC_SEL, GuardController, TxAction } from "@bloxchain/sdk";
-import {
-  encodeAbiParameters,
-  formatEther,
-  keccak256,
-  parseAbiParameters,
-  parseEther,
-  parseUnits,
-  toHex,
-  type Address,
-  type Hex,
-} from "viem";
+import { encodeAbiParameters, formatEther, keccak256, parseAbiParameters, parseEther, parseUnits, toHex, type Address } from "viem";
 import { mockErc20Abi } from "../abis";
-import type { Deployment, TokenInfo } from "../deployments";
+import type { Deployment, GateRole, PqGates, TokenInfo } from "../deployments";
 import { deployArtifact } from "./artifacts";
 import {
-  BROADCASTER_ENTRYPOINTS,
+  GATE_ENTRYPOINTS,
   TRADER_ROLE,
   TRADER_ROLE_NAME,
-  assertCompleted,
+  addOwnerGateAsBroadcaster,
   assertDeskReady,
+  assertPostQuantumRoles,
   guardActions,
-  innerOutcomes,
+  handOwnershipToGates,
   mintAccount,
+  nextMintIndex,
   operationOf,
+  predictAccount,
   roleActions,
-  rotateBroadcaster,
   selectorOf,
-  signNewMetaTx,
+  submitGovernedApprove,
   submitGuardBatch,
   submitRoleBatch,
 } from "./bloxchain";
-import { ensureGas, loadState, saveState, writeDeployment, type Desk, type SetupState } from "./context";
-import { deployGate, deployMldsaVerifier, registerMldsaKey, sentinelKey } from "./pq";
+import { loadState, saveState, writeDeployment, type Desk, type SetupState } from "./context";
+import { deployGate, deployMldsaVerifier, gateKey, registerMldsaKey } from "./pq";
 import { POOL_FEE, createPool, mintTokens } from "./uniswap";
 
 /** Policy the desk starts with (USD, 8 decimals on-chain). */
@@ -43,8 +34,7 @@ export const DEFAULT_LIMITS = {
   maxOracleAge: 3600,
 };
 
-/** Gas the setup broadcaster burns: guard and role batches, two governed approvals, the rotation approval. */
-const SETUP_BROADCASTER_GAS = 10_500_000n;
+const GATE_ROLES: GateRole[] = ["sentinel", "owner", "recovery"];
 
 type Log = (line: string) => void;
 
@@ -63,33 +53,23 @@ async function step<T>(state: SetupState, desk: Desk, name: string, log: Log, ru
 
 async function fundActors(desk: Desk, log: Log): Promise<void> {
   if (desk.network.name === "base-sepolia-fork") {
-    for (const actor of [desk.owner, desk.broadcaster, desk.agent, desk.relayer]) {
+    for (const actor of [desk.funder, desk.agent, desk.relayer]) {
       await desk.client.request({ method: "anvil_setBalance" as never, params: [actor.address, toHex(parseEther("10"))] as never });
     }
     log("  fork: set 10 ETH on every actor");
     return;
   }
-  log(`  owner ${desk.owner.address} has ${formatEther(await desk.client.getBalance({ address: desk.owner.address }))} ETH`);
-  // Only the setup broadcaster spends during setup; the agent and relayer are topped up when they first act.
-  await ensureGas(desk, desk.broadcaster, SETUP_BROADCASTER_GAS);
+  // The relayer is topped up from the funder before each gate submission.
+  log(`  funder ${desk.funder.address} has ${formatEther(await desk.client.getBalance({ address: desk.funder.address }))} ETH`);
 }
 
-/** Owner-signed, broadcaster-submitted `token.approve(tradeGuard, amount)` from the account (one-signature path). */
-async function governedApprove(desk: Desk, account: Address, token: TokenInfo, spender: Address, amount: bigint): Promise<Hex> {
-  const signed = await signNewMetaTx(desk, {
-    account,
-    signer: desk.owner,
-    handlerSelector: GC_SEL.REQUEST_AND_APPROVE_EXECUTION_SELECTOR as Hex,
-    action: TxAction.SIGN_META_REQUEST_AND_APPROVE,
-    target: token.address,
+/** TradeGuard pulls swap inputs from the account; the allowance is a governed `approve` the funder signs during setup. */
+async function governedApprove(desk: Desk, account: Address, gates: PqGates, token: TokenInfo, spender: Address, amount: bigint) {
+  const hash = await submitGovernedApprove(desk, account, gates, token.address, {
+    selector: selectorOf("approve"),
     operationType: operationOf("approve"),
-    executionSelector: selectorOf("approve"),
-    executionParams: encodeAbiParameters(parseAbiParameters("address, uint256"), [spender, amount]),
-    gasLimit: 150_000n,
+    params: encodeAbiParameters(parseAbiParameters("address, uint256"), [spender, amount]),
   });
-  const gc = new GuardController(desk.client, desk.broadcaster.wallet, account, desk.chain);
-  const result = await gc.requestAndApproveExecution(signed, { from: desk.broadcaster.address });
-  assertCompleted(innerOutcomes(desk, account, await result.wait()), `approve ${token.symbol}`);
   const allowance = await desk.client.readContract({
     address: token.address,
     abi: mockErc20Abi,
@@ -97,12 +77,12 @@ async function governedApprove(desk: Desk, account: Address, token: TokenInfo, s
     args: [account, spender],
   });
   if (allowance !== amount) throw new Error(`approve ${token.symbol}: allowance is ${allowance}, expected ${amount}`);
-  return result.hash;
+  return hash;
 }
 
 /**
- * Idempotent: every step is recorded in .desk/state-<network>.json and skipped on re-run.
- * Ends by making the PQ gate the account's only broadcaster and writing deployments/<network>.json.
+ * Idempotent: every step is recorded in .desk/state-<network>-v2.json and skipped on re-run.
+ * Ends with every protected role on a PQGate (owner, recovery, broadcasters) and writes deployments/<network>.json.
  */
 export async function setup(desk: Desk, log: Log): Promise<Deployment> {
   let state = loadState(desk.network);
@@ -112,7 +92,9 @@ export async function setup(desk: Desk, log: Log): Promise<Deployment> {
     state = { txs: {}, steps: {} };
   }
   const need = <T>(value: T | null | undefined, what: string): T => {
-    if (value === undefined || value === null) throw new Error(`setup state is missing ${what}; delete .desk/state-${desk.network.name}.json to restart`);
+    if (value === undefined || value === null) {
+      throw new Error(`setup state is missing ${what}; delete .desk/state-${desk.network.name}-v2.json to restart`);
+    }
     return value;
   };
 
@@ -136,8 +118,53 @@ export async function setup(desk: Desk, log: Log): Promise<Deployment> {
     Object.assign(state.txs, txs);
   });
 
-  await step(state, desk, "mint Bloxchain account (official BasicFactory)", log, async () => {
-    const { account, hash } = await mintAccount(desk);
+  const keys = { sentinel: gateKey("sentinel"), owner: gateKey("owner"), recovery: gateKey("recovery") };
+  await step(state, desk, "deploy ML-DSA-44 verifier", log, async () => {
+    const deployed = await deployMldsaVerifier(desk);
+    state.mldsa = {
+      verifier: deployed.verifier,
+      keyFactory: deployed.factory,
+      keys: {
+        sentinel: keccak256(keys.sentinel.publicKey),
+        owner: keccak256(keys.owner.publicKey),
+        recovery: keccak256(keys.recovery.publicKey),
+      },
+    };
+    Object.assign(state.txs, deployed.txs);
+  });
+  const mldsa = need(state.mldsa, "mldsa");
+  // The recovery key is cold and rarely used: it verifies on the slow path rather than paying for registration.
+  for (const role of ["sentinel", "owner"] as const) {
+    await step(state, desk, `register the ${role} ML-DSA-44 key (fast path)`, log, async () => {
+      const { mldsaRegisterA, mldsaRegisterT } = await registerMldsaKey(desk, mldsa.keyFactory, keys[role]);
+      state.txs[`${role}RegisterA`] = mldsaRegisterA;
+      state.txs[`${role}RegisterT`] = mldsaRegisterT;
+    });
+  }
+
+  // The gates are bound to the account's address, so it is fixed (deterministic mint slot) before they exist.
+  if (state.mintIndex === undefined) {
+    state.mintIndex = (await nextMintIndex(desk)).toString();
+    saveState(desk.network, state);
+  }
+  const mintIndex = BigInt(state.mintIndex);
+  const predicted = predictAccount(desk, mintIndex);
+  for (const role of GATE_ROLES) {
+    await step(state, desk, `deploy the ${role} PQGate`, log, async () => {
+      const gate = await deployGate(desk, predicted, mldsa.verifier, keys[role], GATE_ENTRYPOINTS[role]);
+      state.gateAddresses = { ...state.gateAddresses, [role]: gate.address };
+      state.txs[`deploy${role[0].toUpperCase()}${role.slice(1)}Gate`] = gate.hash;
+      log(`  ${role} gate ${gate.address}`);
+    });
+  }
+  const gates: PqGates = {
+    sentinel: need(state.gateAddresses?.sentinel, "sentinel gate"),
+    owner: need(state.gateAddresses?.owner, "owner gate"),
+    recovery: need(state.gateAddresses?.recovery, "recovery gate"),
+  };
+
+  await step(state, desk, "mint Bloxchain account (official BasicFactory): broadcaster = sentinel gate", log, async () => {
+    const { account, hash } = await mintAccount(desk, { index: mintIndex, broadcaster: gates.sentinel, recovery: gates.owner });
     state.account = account;
     state.txs.mintAccount = hash;
     log(`  account ${account}`);
@@ -161,81 +188,50 @@ export async function setup(desk: Desk, log: Log): Promise<Deployment> {
   const tradeGuard = need(state.tradeGuard, "tradeGuard");
   const tokenAddresses = [tokens.usd.address, tokens.eth.address];
 
-  await step(state, desk, "guard batch: register swap/swapLarge/approve + whitelist targets", log, async () => {
-    state.txs.guardBatch = await submitGuardBatch(desk, account, guardActions(desk, tradeGuard, tokenAddresses));
+  await step(state, desk, "guard batch: register swap/swapLarge/approve, whitelist TradeGuard and tokens", log, async () => {
+    state.txs.guardBatch = await submitGuardBatch(desk, account, gates, guardActions(desk, tradeGuard, tokenAddresses));
   });
-  await step(state, desk, `role batch: create ${TRADER_ROLE_NAME}, add agent, grant steps`, log, async () => {
-    state.txs.roleBatch = await submitRoleBatch(desk, account, roleActions(desk, desk.agent.address));
+  await step(state, desk, `role batch: create ${TRADER_ROLE_NAME}, add agent, grant owner/recovery/broadcaster steps`, log, async () => {
+    state.txs.roleBatch = await submitRoleBatch(desk, account, gates, roleActions(desk, desk.agent.address));
   });
-  await step(state, desk, "flow readiness probe", log, () => assertDeskReady(desk, account, tradeGuard, tokenAddresses));
+  await step(state, desk, "flow readiness probe", log, () =>
+    assertDeskReady(desk, account, desk.funder.address, tradeGuard, tokenAddresses),
+  );
 
   await step(state, desk, "governed approvals: account allows TradeGuard to pull", log, async () => {
-    state.txs.approveUsd = await governedApprove(desk, account, tokens.usd, tradeGuard, parseUnits("10000", tokens.usd.decimals));
-    state.txs.approveEth = await governedApprove(desk, account, tokens.eth, tradeGuard, parseUnits("5", tokens.eth.decimals));
+    state.txs.approveUsd = await governedApprove(desk, account, gates, tokens.usd, tradeGuard, parseUnits("10000", tokens.usd.decimals));
+    state.txs.approveEth = await governedApprove(desk, account, gates, tokens.eth, tradeGuard, parseUnits("5", tokens.eth.decimals));
   });
   await step(state, desk, "fund account with kUSDC and kWETH", log, async () => {
-    state.txs.fundUsd = await mintTokens(desk, desk.owner, tokens.usd, account, parseUnits("1000", tokens.usd.decimals));
-    state.txs.fundEth = await mintTokens(desk, desk.owner, tokens.eth, account, parseUnits("0.5", tokens.eth.decimals));
+    state.txs.fundUsd = await mintTokens(desk, desk.funder, tokens.usd, account, parseUnits("1000", tokens.usd.decimals));
+    state.txs.fundEth = await mintTokens(desk, desk.funder, tokens.eth, account, parseUnits("0.5", tokens.eth.decimals));
   });
 
-  const key = sentinelKey();
-  await step(state, desk, "deploy ML-DSA-44 verifier", log, async () => {
-    const deployed = await deployMldsaVerifier(desk);
-    state.mldsa = { verifier: deployed.verifier, keyFactory: deployed.factory, publicKeyHash: keccak256(key.publicKey) };
-    Object.assign(state.txs, deployed.txs);
+  await step(state, desk, "add the owner gate as a second broadcaster (for owner-approved early releases)", log, async () => {
+    const { request, approval } = await addOwnerGateAsBroadcaster(desk, account, gates);
+    state.txs.ownerGateBroadcasterRequest = request;
+    state.txs.ownerGateBroadcasterApproval = approval;
   });
-  const mldsa = need(state.mldsa, "mldsa");
-  await step(state, desk, "register the sentinel's ML-DSA-44 key (fast path)", log, async () => {
-    Object.assign(state.txs, await registerMldsaKey(desk, mldsa.keyFactory, key));
+  await step(state, desk, "hand ownership to the owner gate and recovery to the recovery gate", log, async () => {
+    Object.assign(state.txs, await handOwnershipToGates(desk, account, gates));
   });
-
-  await step(state, desk, "deploy PQGate", log, async () => {
-    const gate = await deployGate(desk, account, mldsa.verifier, key, BROADCASTER_ENTRYPOINTS);
-    state.pqGate = gate.address;
-    state.txs.deployPqGate = gate.hash;
-  });
-  const pqGate = need(state.pqGate, "pqGate");
-
-  await step(state, desk, "rotate broadcaster: setup EOA -> PQGate", log, async () => {
-    const { request, approval } = await rotateBroadcaster(desk, account, pqGate);
-    state.txs.broadcasterRequest = request;
-    state.txs.broadcasterApproval = approval;
-  });
-  // The setup EOA holds no role after the rotation; give its leftover gas back for the agent and relayer.
-  await step(state, desk, "return the setup broadcaster's leftover gas to the owner", log, async () => {
-    if (desk.network.name === "base-sepolia-fork") return;
-    const balance = await desk.client.getBalance({ address: desk.broadcaster.address });
-    const { maxFeePerGas } = await desk.client.estimateFeesPerGas();
-    const keep = 21_000n * maxFeePerGas * 2n; // transfer gas plus room for Base's L1 data fee
-    if (balance <= keep) return;
-    const hash = await desk.broadcaster.wallet.sendTransaction({
-      to: desk.owner.address,
-      value: balance - keep,
-      account: desk.broadcaster.account,
-      chain: desk.chain,
-    });
-    await desk.client.waitForTransactionReceipt({ hash });
-    log(`  returned ${formatEther(balance - keep)} ETH`);
-  });
+  await step(state, desk, "verify: every protected role is a PQGate, the funder holds no role", log, () =>
+    assertPostQuantumRoles(desk, account, gates),
+  );
   saveState(desk.network, state);
 
   const deployment: Deployment = {
+    version: 2,
     network: desk.network.name,
     chainId: desk.network.chainId,
     deployedAt: new Date().toISOString(),
     account,
     tradeGuard,
-    pqGate,
+    gates,
     mldsa,
     tokens,
     pool: need(state.pool, "pool"),
-    actors: {
-      owner: desk.owner.address,
-      agent: desk.agent.address,
-      recovery: desk.recovery.address,
-      setupBroadcaster: desk.broadcaster.address,
-      sentinelRelayer: desk.relayer.address,
-    },
+    actors: { funder: desk.funder.address, agent: desk.agent.address, sentinelRelayer: desk.relayer.address },
     traderRole: { name: TRADER_ROLE_NAME, hash: TRADER_ROLE },
     txs: state.txs,
   };

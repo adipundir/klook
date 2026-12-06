@@ -8,10 +8,10 @@
  * Commands: init, keys, setup, status, signals, markets, fomo, trade, pending, approve, cancel, attack, sync-price.
  * Secrets come from .env.desk and are never printed.
  */
-import { formatEther, formatUnits, isAddress, zeroAddress, type Address } from "viem";
+import { formatEther, formatUnits, isAddress, parseUnits, zeroAddress, type Address } from "viem";
 import { chainlinkFeedAbi, mockErc20Abi, pqGateAbi, tradeGuardAbi } from "../lib/abis";
 import { createClients } from "../lib/chain";
-import { resolveNetwork, type Deployment } from "../lib/deployments";
+import { resolveNetwork, type Deployment, type GateRole } from "../lib/deployments";
 import { TRADER_ROLE, guardReader } from "../lib/desk/bloxchain";
 import { createDesk, explorerAddress, findDeployment, readDeployment, type Desk } from "../lib/desk/context";
 import { ensureKeys, envFile } from "../lib/desk/env";
@@ -20,6 +20,7 @@ import { installSkill } from "../lib/desk/install";
 import { setup } from "../lib/desk/setup";
 import { readSignals } from "../lib/desk/signals";
 import {
+  ATTACKS,
   SentinelRefusal,
   approveLarge,
   buildSwap,
@@ -28,6 +29,7 @@ import {
   pendingRequests,
   recordIntent,
   requestLarge,
+  requestWithdrawal,
   revertReason,
   runAttack,
   statusName,
@@ -37,7 +39,7 @@ import {
 import { syncPoolToOracle } from "../lib/desk/uniswap";
 import { FOMO_BOARDS, fomoBoard, isFomoBoard, polymarketEth } from "../lib/desk/web";
 
-const ATTACKS: Attack[] = ["agent-direct", "drain", "oversize", "forged-pq"];
+const isAttack = (value: string): value is Attack => (ATTACKS as readonly string[]).includes(value);
 
 function parseArgs(argv: string[]) {
   const positional: string[] = [];
@@ -62,36 +64,41 @@ const usd8 = (value: bigint) => `$${Number(formatUnits(value, 8)).toFixed(2)}`;
 const short = (hex: string) => `${hex.slice(0, 10)}…${hex.slice(-6)}`;
 
 async function printStatus(desk: Desk, dep: Deployment) {
-  const reader = guardReader(desk, dep.account);
-  const [owner, broadcasters, recovery, timeLock, traders, limits, remaining, usdBal, ethBal, pending] = await Promise.all([
+  const reader = guardReader(desk, dep.account, dep.gates.owner);
+  const [owner, broadcasters, recovery, timeLock, traders, funderRoles, limits, remaining, usdBal, ethBal, pending] = await Promise.all([
     reader.owner(),
     reader.getBroadcasters(),
     reader.getRecovery(),
     reader.getTimeLockPeriodSec(),
     reader.getAuthorizedWallets(TRADER_ROLE),
+    reader.getWalletRoles(dep.actors.funder),
     desk.client.readContract({ address: dep.tradeGuard, abi: tradeGuardAbi, functionName: "limits" }),
     desk.client.readContract({ address: dep.tradeGuard, abi: tradeGuardAbi, functionName: "remainingDailyUsd" }),
     desk.client.readContract({ address: dep.tokens.usd.address, abi: mockErc20Abi, functionName: "balanceOf", args: [dep.account] }),
     desk.client.readContract({ address: dep.tokens.eth.address, abi: mockErc20Abi, functionName: "balanceOf", args: [dep.account] }),
     pendingRequests(desk, dep),
   ]);
-  const gateNonce = dep.pqGate
-    ? await desk.client.readContract({ address: dep.pqGate, abi: pqGateAbi, functionName: "nonce" })
-    : null;
-  const label = (a: Address) =>
-    a.toLowerCase() === dep.pqGate?.toLowerCase() ? `${a} (PQGate, ML-DSA-44)` : a.toLowerCase() === dep.actors.setupBroadcaster.toLowerCase() ? `${a} (setup EOA)` : a;
+  const roles = Object.keys(dep.gates) as GateRole[];
+  const nonces = await Promise.all(
+    roles.map((role) => desk.client.readContract({ address: dep.gates[role], abi: pqGateAbi, functionName: "nonce" })),
+  );
+  const label = (a: Address) => {
+    const role = roles.find((r) => dep.gates[r].toLowerCase() === a.toLowerCase());
+    return role ? `${a} (${role} PQGate, ML-DSA-44)` : `${a} (not a desk gate!)`;
+  };
   console.log(`network      ${desk.network.name} (${desk.network.chainId})`);
   console.log(`account      ${dep.account}  ${explorerAddress(desk.network, dep.account)}`);
   console.log(`bloxchain    https://bloxchain.app/workspace/${dep.chainId}/${dep.account}`);
-  console.log(`owner        ${owner}`);
-  console.log(`recovery     ${recovery}`);
+  console.log(`owner        ${label(owner)}`);
+  console.log(`recovery     ${label(recovery)}`);
   console.log(`broadcaster  ${broadcasters.map(label).join(", ")}`);
-  console.log(`trader role  ${traders.join(", ")} (${dep.traderRole.name})`);
+  console.log(`trader role  ${traders.join(", ")} (${dep.traderRole.name}, ECDSA; lands only through a PQGate)`);
+  console.log(`funder       ${dep.actors.funder} holds ${funderRoles.length === 0 ? "no role" : `${funderRoles.length} role(s)!`}`);
   console.log(`time lock    ${Number(timeLock) / 3600}h`);
   console.log(`policy       routine ≤ ${usd8(limits[0])}, large ≤ ${usd8(limits[1])} (owner review), daily ${usd8(limits[2])}, slippage ${limits[3]} bps, oracle age ≤ ${limits[4]}s`);
   console.log(`budget left  ${usd8(remaining)} today`);
   console.log(`holdings     ${formatUnits(usdBal, dep.tokens.usd.decimals)} ${dep.tokens.usd.symbol}, ${formatUnits(ethBal, dep.tokens.eth.decimals)} ${dep.tokens.eth.symbol}`);
-  if (gateNonce !== null) console.log(`pq gate      ${dep.pqGate} — ${gateNonce} ML-DSA-44 submissions`);
+  console.log(`pq gates     ${roles.map((role, i) => `${role} ${nonces[i]}`).join(", ")} ML-DSA-44 submissions`);
   console.log(`pending      ${pending.length === 0 ? "none" : ""}`);
   for (const p of pending) {
     console.log(`  #${p.txId} ${statusName(p.status)} release ${new Date(Number(p.releaseTime) * 1000).toISOString()} requester ${p.requester}${p.swap ? ` amountIn ${p.swap.amountIn}` : ""}`);
@@ -105,19 +112,22 @@ async function main() {
   if (command === "help") {
     console.log(`commands:
   init                          create keys and install the Claude skill (run once)
-  keys                          create .env.desk (testnet keys) if missing; print actor addresses and balances
-  setup                         deploy + provision everything (idempotent, resumable)
-  status                        account, roles, policy, holdings, pending reviews, PQ gate
+  keys                          create or upgrade .env.desk (testnet keys); print actor addresses and balances
+  setup                         deploy + provision everything (idempotent, resumable); ends with every
+                                protected role on a PQGate (ML-DSA-44) and the funder holding none
+  status                        account, roles, policy, holdings, pending reviews, PQ gates
   signals                       live signal snapshot (JSON) for the agent's decision, incl. Polymarket odds
   markets                       Polymarket ETH odds: current-hour up/down and the strike ladder vs Chainlink spot
   fomo [${Object.keys(FOMO_BOARDS).join("|")}] [--limit N]
                                 fomo.family social flow via fomoapi.io (needs FOMO_API_KEY in .env.desk)
   trade --side buy|sell --usd N --thesis "..." [--sources "url1,url2"]
-                                routine size: agent signs -> sentinel ML-DSA co-sign -> PQGate -> account
-                                above routine cap: time-locked request the owner must approve or cancel
-  pending                       held requests
-  approve <txId>                owner approves a held request now (signed approval via PQGate)
-  cancel <txId>                 owner cancels a held request
+                                routine size: agent signs -> sentinel ML-DSA-44 co-sign -> sentinel gate -> account
+                                above routine cap: time-locked request the owner approves or cancels
+  pending                       held requests (trades and withdrawals)
+  approve <txId>                owner approves a held request with its ML-DSA-44 key (early: agent-signed, owner gate submits)
+  cancel <txId> [--by recovery] owner cancels a held request; --by recovery vetoes it with the recovery key
+  withdraw --token kUSDC|kWETH --amount N --to 0x...
+                                owner requests a withdrawal; it waits out the 24h time lock and the recovery can veto it
   attack <${ATTACKS.join("|")}|all> [--to 0x...]
                                 on-chain rejection demos (each lands as a rejected tx or a FAILED record)
   sync-price                    move the mock pool back to the Chainlink price (testnet stand-in for arbitrage)
@@ -126,18 +136,19 @@ options: --network base-sepolia | base-sepolia-fork`);
   }
 
   if (command === "init" || command === "keys") {
-    const created = ensureKeys();
+    const added = ensureKeys();
     const desk = createDesk();
-    console.log(`${created ? "created" : "using"} ${envFile()}`);
+    console.log(`${added.length ? `added ${added.join(", ")} to` : "using"} ${envFile()}`);
     if (command === "init") {
       const skill = installSkill();
       console.log(skill ? `installed the klook-desk skill at ${skill}` : `the klook-desk skill loads from .claude/skills in ${deskHome()}`);
     }
-    for (const actor of [desk.owner, desk.broadcaster, desk.recovery, desk.agent, desk.relayer]) {
+    for (const actor of [desk.funder, desk.agent, desk.relayer]) {
       const balance = await desk.client.getBalance({ address: actor.address });
       console.log(`${actor.label.padEnd(18)} ${actor.address}  ${formatEther(balance)} ETH`);
     }
-    console.log(`fund the owner with ≥0.0005 ETH on ${desk.network.name} (setup uses ~0.0003) before \`setup\``);
+    console.log("owner, recovery and sentinel are ML-DSA-44 keys: setup deploys a PQGate for each");
+    console.log(`fund the funder with ≥0.001 ETH on ${desk.network.name} before \`setup\``);
     if (command === "init") console.log(`then open Claude Code and say "set up my klook desk"`);
     return;
   }
@@ -228,8 +239,7 @@ options: --network base-sepolia | base-sepolia-fork`);
         const swap = await buildSwap(desk, dep, side, usd, intentHash, 300n);
         const held = await requestLarge(desk, dep, swap);
         console.log(`$${usd} is above the routine cap $${routineCap}: posted time-locked request #${held.txId}`);
-        console.log(`  owner review: approve with \`${deskCommand(`approve ${held.txId}`)}\` or cancel with \`${deskCommand(`cancel ${held.txId}`)}\``);
-        console.log(`  or in bloxchain.app: https://bloxchain.app/workspace/${dep.chainId}/${dep.account}`);
+        console.log(`  owner review (ML-DSA-44): \`${deskCommand(`approve ${held.txId}`)}\` or \`${deskCommand(`cancel ${held.txId}`)}\``);
         console.log(`  release time (delayed path) ${new Date(Number(held.releaseTime) * 1000).toISOString()}`);
         console.log(`  tx ${held.url}`);
       }
@@ -248,19 +258,41 @@ options: --network base-sepolia | base-sepolia-fork`);
       return;
     }
 
-    case "approve":
+    case "approve": {
+      const txId = BigInt(positional[0] ?? NaN);
+      const result = await approveLarge(desk, dep, txId);
+      console.log(`approve #${txId} (${result.path}): ${result.outcomes.map((o) => `record #${o.txId} ${o.statusName}`).join(", ") || "no terminal record"}`);
+      if (result.trade) console.log(`  swapped, notional ${usd8(result.trade.notionalUsd)}`);
+      console.log(`  tx ${result.url}`);
+      return;
+    }
+
     case "cancel": {
       const txId = BigInt(positional[0] ?? NaN);
-      const result = command === "approve" ? await approveLarge(desk, dep, txId) : await cancelLarge(desk, dep, txId);
-      console.log(`${command} #${txId}: ${result.outcomes.map((o) => `record #${o.txId} ${o.statusName}`).join(", ") || "no terminal record"}`);
+      const by = flags.by === "recovery" ? "recovery" : "owner";
+      const result = await cancelLarge(desk, dep, txId, by);
+      console.log(`cancel #${txId} by the ${by} gate: ${result.outcomes.map((o) => `record #${o.txId} ${o.statusName}`).join(", ") || "no terminal record"}`);
+      console.log(`  tx ${result.url}`);
+      return;
+    }
+
+    case "withdraw": {
+      const token = [dep.tokens.usd, dep.tokens.eth].find((t) => t.symbol.toLowerCase() === (flags.token ?? "").toLowerCase());
+      if (!token) throw new Error(`--token must be ${dep.tokens.usd.symbol} or ${dep.tokens.eth.symbol}`);
+      if (!flags.to || !isAddress(flags.to)) throw new Error("--to must be an address");
+      const amount = parseUnits(flags.amount ?? "", token.decimals);
+      if (amount <= 0n) throw new Error("--amount must be positive");
+      const result = await requestWithdrawal(desk, dep, token, flags.to, amount);
+      console.log(`withdrawal of ${flags.amount} ${token.symbol} to ${flags.to}: held as request #${result.txId}`);
+      console.log(`  approvable by the owner after ${new Date(Number(result.releaseTime) * 1000).toISOString()}; the recovery can veto it until then`);
       console.log(`  tx ${result.url}`);
       return;
     }
 
     case "attack": {
       const which = positional[0] ?? "all";
-      const attacks = which === "all" ? ATTACKS : [which as Attack];
-      if (!attacks.every((a) => ATTACKS.includes(a))) throw new Error(`unknown attack "${which}"`);
+      if (which !== "all" && !isAttack(which)) throw new Error(`unknown attack "${which}" (${ATTACKS.join(", ")}, all)`);
+      const attacks = which === "all" ? ATTACKS : [which];
       const attacker = (flags.to && isAddress(flags.to) ? flags.to : "0x000000000000000000000000000000000000dEaD") as Address;
       for (const attack of attacks) {
         const result = await runAttack(desk, dep, attack, attacker);

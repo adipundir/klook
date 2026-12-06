@@ -93,7 +93,7 @@ export async function createPool(
   usd: TokenInfo,
 ): Promise<{ pool: Address; txs: Record<string, Hex> }> {
   const { uniswap } = desk.network;
-  const owner = desk.owner;
+  const owner = desk.funder;
   const { price8 } = await oracleEthUsd(desk);
   const sqrtPriceX96 = sqrtPriceX96For(eth, usd, price8);
   const [token0, token1] = BigInt(eth.address) < BigInt(usd.address) ? [eth, usd] : [usd, eth];
@@ -149,7 +149,7 @@ export async function createPool(
 }
 
 /**
- * Testnet stand-in for arbitrage: nobody arbs a mock pool, so the owner (who can mint both tokens)
+ * Testnet stand-in for arbitrage: nobody arbs a mock pool, so the funder (who can mint both tokens)
  * swaps it back to the Chainlink price with a price limit. Returns null when already within tolerance.
  */
 export async function syncPoolToOracle(
@@ -165,7 +165,7 @@ export async function syncPoolToOracle(
   const deviation = poolUsd8 > price8 ? poolUsd8 - price8 : price8 - poolUsd8;
   if (deviation * 10_000n <= price8 * toleranceBps) return null;
 
-  const owner = desk.owner;
+  const owner = desk.funder;
   const buyEth = poolUsd8 < price8; // pool ETH too cheap: buy ETH with USD to push it up
   const [tokenIn, tokenOut] = buyEth ? [usd, eth] : [eth, usd];
   const amountIn = buyEth ? 10_000_000n * 10n ** BigInt(usd.decimals) : 10_000n * 10n ** BigInt(eth.decimals);

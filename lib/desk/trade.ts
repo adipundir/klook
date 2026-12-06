@@ -1,6 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import {
-  EngineBlox,
   GUARD_CONTROLLER_FUNCTION_SELECTORS as GC_SEL,
   GuardController,
   TxAction,
@@ -26,22 +25,25 @@ import {
   type TransactionReceipt,
 } from "viem";
 import { mockErc20Abi, pqGateAbi, tradeGuardAbi } from "../abis";
-import type { Deployment, TokenInfo } from "../deployments";
+import type { Deployment, GateRole, TokenInfo } from "../deployments";
 import {
+  ERC20_TRANSFER_OPERATION,
+  ERC20_TRANSFER_SELECTOR,
   accountCall,
+  directCall,
   guardReader,
-  innerOutcomes,
   operationOf,
   selectorOf,
   signExistingMetaTx,
   signNewMetaTx,
   txIdsFromReceipt,
+  viaGate,
   type Outcome,
 } from "./bloxchain";
-import { ensureGas, explorerTx, type Desk } from "./context";
-import { GATE_SUBMIT_GAS, sentinelKey, signForGate, submitViaGate } from "./pq";
-import { snapshotHash, type SignalSnapshot } from "./signals";
+import { ensureGas, explorerTx, type Actor, type Desk } from "./context";
 import { deskPath } from "./home";
+import { gateKey, keyFromSeed, signForGate, type MldsaKey } from "./pq";
+import { snapshotHash, type SignalSnapshot } from "./signals";
 import { POOL_FEE, ethUsd8FromSqrtPrice, oracleEthUsd, poolState, quoteExactIn } from "./uniswap";
 
 const SWAP_PARAMS = parseAbiParameters("address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash");
@@ -194,6 +196,7 @@ export interface Executed {
   hash: Hex;
   status: "success" | "reverted";
   url: string;
+  receipt: TransactionReceipt;
   outcomes: Outcome[];
   trade: { amountIn: bigint; amountOut: bigint; notionalUsd: bigint; large: boolean } | null;
 }
@@ -205,21 +208,35 @@ function tradeFromReceipt(dep: Deployment, receipt: TransactionReceipt): Execute
   return event ? { amountIn: event.args.amountIn, amountOut: event.args.amountOut, notionalUsd: event.args.notionalUsd, large: event.args.large } : null;
 }
 
-/** Relays an account call through the PQ gate with the sentinel's ML-DSA-44 signature. */
-export async function relay(desk: Desk, dep: Deployment, call: Hex, opts: { force?: boolean; forgedSeed?: Hex } = {}): Promise<Executed> {
-  if (!dep.pqGate) throw new Error("No PQ gate on this deployment; run setup to completion");
-  const key = opts.forgedSeed ? sentinelKey(opts.forgedSeed) : sentinelKey();
-  const signature = await signForGate(desk, dep.pqGate, call, key);
-  await ensureGas(desk, desk.relayer, GATE_SUBMIT_GAS);
-  const { hash, receipt } = await submitViaGate(desk, dep.pqGate, call, signature, desk.relayer, opts.force ?? false);
+/**
+ * Submits `call` through one of the desk's PQGates, signed with that gate's ML-DSA-44 key (or `key`, for the forged-key
+ * demos). The recovery key verifies on the slow path, so it gets a bigger gas budget.
+ */
+async function viaDeskGate(
+  desk: Desk,
+  dep: Deployment,
+  role: GateRole,
+  call: Hex,
+  opts: { force?: boolean; key?: MldsaKey } = {},
+): Promise<Executed> {
+  const result = await viaGate(desk, dep.account, dep.gates[role], opts.key ?? gateKey(role), call, {
+    force: opts.force,
+    budgetGas: role === "recovery" ? 8_000_000n : 5_000_000n,
+  });
+  const ok = result.receipt.status === "success";
   return {
-    hash,
-    status: receipt.status,
-    url: explorerTx(desk.network, hash),
-    outcomes: receipt.status === "success" ? innerOutcomes(desk, dep.account, receipt) : [],
-    trade: receipt.status === "success" ? tradeFromReceipt(dep, receipt) : null,
+    hash: result.hash,
+    status: result.receipt.status,
+    url: explorerTx(desk.network, result.hash),
+    receipt: result.receipt,
+    outcomes: result.outcomes,
+    trade: ok ? tradeFromReceipt(dep, result.receipt) : null,
   };
 }
+
+/** Relays an account call through the sentinel gate with the sentinel's ML-DSA-44 signature. */
+export const relay = (desk: Desk, dep: Deployment, call: Hex, opts: { force?: boolean; key?: MldsaKey } = {}) =>
+  viaDeskGate(desk, dep, "sentinel", call, opts);
 
 /** Routine path: agent signs, sentinel reviews and co-signs, gate verifies ML-DSA-44 on-chain, account executes. */
 export async function executeRoutine(desk: Desk, dep: Deployment, swap: SwapArgs) {
@@ -230,7 +247,7 @@ export async function executeRoutine(desk: Desk, dep: Deployment, swap: SwapArgs
   return { ...executed, notes };
 }
 
-/** Large path: the agent may only post a time-locked request; the owner approves or cancels. */
+/** Large path: the agent may only post a time-locked request; the owner approves or cancels, the recovery may veto. */
 export async function requestLarge(desk: Desk, dep: Deployment, swap: SwapArgs) {
   await ensureGas(desk, desk.agent, 900_000n);
   const gc = new GuardController(desk.client, desk.agent.wallet, dep.account, desk.chain);
@@ -246,7 +263,7 @@ export async function requestLarge(desk: Desk, dep: Deployment, swap: SwapArgs) 
   const receipt = await result.wait();
   const [txId] = txIdsFromReceipt(dep.account, receipt);
   if (txId === undefined) throw new Error(`large request ${result.hash}: no txId`);
-  const record = await guardReader(desk, dep.account).getTransaction(txId);
+  const record = await guardReader(desk, dep.account, dep.gates.owner).getTransaction(txId);
   return { txId, hash: result.hash, url: explorerTx(desk.network, result.hash), releaseTime: record.releaseTime };
 }
 
@@ -260,7 +277,7 @@ export interface PendingRequest {
 }
 
 export async function pendingRequests(desk: Desk, dep: Deployment): Promise<PendingRequest[]> {
-  const reader = guardReader(desk, dep.account);
+  const reader = guardReader(desk, dep.account, dep.gates.owner);
   const ids = await reader.getPendingTransactions();
   return Promise.all(
     ids.map(async (txId) => {
@@ -280,25 +297,46 @@ export async function pendingRequests(desk: Desk, dep: Deployment): Promise<Pend
   );
 }
 
-/** Owner approves a held request now with a signature (the signed-approval path skips the wait). */
+/**
+ * Owner approves a held request with the owner's ML-DSA-44 key. Before the time lock ends, the agent signs the
+ * approval and it lands only through the owner gate (agent ECDSA + owner ML-DSA-44). After it ends, the owner gate
+ * approves directly.
+ */
 export async function approveLarge(desk: Desk, dep: Deployment, txId: bigint) {
+  const [record, block] = await Promise.all([
+    guardReader(desk, dep.account, dep.gates.owner).getTransaction(txId),
+    desk.client.getBlock(),
+  ]);
+  if (record.releaseTime <= block.timestamp) {
+    return { path: "time lock over: owner gate approves", ...(await viaDeskGate(desk, dep, "owner", directCall("approveTimeLockExecution", [txId]))) };
+  }
   const signed = await signExistingMetaTx(
     desk,
     dep.account,
-    desk.owner,
+    desk.agent,
     txId,
     GC_SEL.APPROVE_TIMELOCK_EXECUTION_META_SELECTOR as Hex,
     TxAction.SIGN_META_APPROVE,
   );
-  return relay(desk, dep, accountCall("approveTimeLockExecutionWithMetaTx", signed));
+  return {
+    path: "early: agent-signed approval, submitted by the owner gate with the owner's ML-DSA-44 signature",
+    ...(await viaDeskGate(desk, dep, "owner", accountCall("approveTimeLockExecutionWithMetaTx", signed))),
+  };
 }
 
-/** Owner vetoes a held request directly on-chain. */
-export async function cancelLarge(desk: Desk, dep: Deployment, txId: bigint) {
-  const gc = new GuardController(desk.client, desk.owner.wallet, dep.account, desk.chain);
-  const result = await gc.cancelTimeLockExecution(txId, { from: desk.owner.address });
-  const receipt = await result.wait();
-  return { hash: result.hash, url: explorerTx(desk.network, result.hash), outcomes: innerOutcomes(desk, dep.account, receipt) };
+/** The owner (or the recovery, as a veto) cancels a held request directly, through its PQGate. */
+export const cancelLarge = (desk: Desk, dep: Deployment, txId: bigint, by: "owner" | "recovery" = "owner") =>
+  viaDeskGate(desk, dep, by, directCall("cancelTimeLockExecution", [txId]));
+
+/** The owner requests `token.transfer(to, amount)` from the account; it waits out the time lock and the recovery can veto it. */
+export async function requestWithdrawal(desk: Desk, dep: Deployment, token: TokenInfo, to: Address, amount: bigint) {
+  const params = encodeAbiParameters(parseAbiParameters("address, uint256"), [to, amount]);
+  const call = directCall("executeWithTimeLock", [token.address, 0n, ERC20_TRANSFER_SELECTOR, params, 120_000n, ERC20_TRANSFER_OPERATION]);
+  const executed = await viaDeskGate(desk, dep, "owner", call);
+  const [txId] = txIdsFromReceipt(dep.account, executed.receipt);
+  if (txId === undefined) throw new Error(`withdrawal request ${executed.hash}: no txId`);
+  const record = await guardReader(desk, dep.account, dep.gates.owner).getTransaction(txId);
+  return { ...executed, txId, releaseTime: record.releaseTime };
 }
 
 // ============ Revert reasons ============
@@ -332,7 +370,8 @@ export async function replayReason(desk: Desk, tx: { from: Address; to: Address;
 
 // ============ Attacks: each must be rejected on-chain, not by our own off-chain checks ============
 
-export type Attack = "agent-direct" | "drain" | "oversize" | "forged-pq";
+export const ATTACKS = ["agent-direct", "drain", "oversize", "forged-pq", "funder-takeover", "forged-owner"] as const;
+export type Attack = (typeof ATTACKS)[number];
 
 export interface AttackResult {
   attack: Attack;
@@ -344,40 +383,47 @@ export interface AttackResult {
   outcomes: Outcome[];
 }
 
+/** Sends `data` from an EOA with a fixed gas limit, so a call the chain rejects lands on-chain as a visible revert. */
+async function sendRejected(desk: Desk, from: Actor, to: Address, data: Hex, gas: bigint) {
+  await ensureGas(desk, from, gas);
+  const hash = await from.wallet.sendTransaction({ to, data, gas, account: from.account, chain: desk.chain });
+  const receipt = await desk.client.waitForTransactionReceipt({ hash });
+  return { hash, receipt, reason: await replayReason(desk, { from: from.address, to, data }) };
+}
+
 export async function runAttack(desk: Desk, dep: Deployment, attack: Attack, attacker: Address): Promise<AttackResult> {
   const routineUsd = 5;
+  const forgedKey = () => keyFromSeed(keccak256(stringToHex(`forged-${attack}-${Date.now()}`)));
+  const usdBalance = () =>
+    desk.client.readContract({ address: dep.tokens.usd.address, abi: mockErc20Abi, functionName: "balanceOf", args: [dep.account] });
   switch (attack) {
     case "agent-direct": {
       // The agent skips the sentinel and the PQ gate and submits its own valid signature.
       const swap = await buildSwap(desk, dep, "buy", routineUsd, keccak256(stringToHex("attack:agent-direct")));
       const signed = await agentSignSwap(desk, dep, swap);
-      const data = accountCall("requestAndApproveExecution", signed);
       // Reverts at the broadcaster check, so a small fixed limit is plenty and keeps the agent's gas need tiny.
-      await ensureGas(desk, desk.agent, 600_000n);
-      const hash = await desk.agent.wallet.sendTransaction({ to: dep.account, data, gas: 600_000n, account: desk.agent.account, chain: desk.chain });
-      const receipt = await desk.client.waitForTransactionReceipt({ hash });
+      const sent = await sendRejected(desk, desk.agent, dep.account, accountCall("requestAndApproveExecution", signed), 600_000n);
       return {
         attack,
-        story: "agent submits its own signed swap, bypassing the sentinel and the PQ gate",
-        hash,
-        url: explorerTx(desk.network, hash),
-        minedStatus: receipt.status,
-        rejectedBy: `account: ${await replayReason(desk, { from: desk.agent.address, to: dep.account, data })}`,
+        story: "agent submits its own signed swap, bypassing the sentinel and the PQ gates",
+        hash: sent.hash,
+        url: explorerTx(desk.network, sent.hash),
+        minedStatus: sent.receipt.status,
+        rejectedBy: `account: ${sent.reason}`,
         outcomes: [],
       };
     }
     case "drain": {
       // A prompt-injected agent signs an ERC-20 transfer of the whole USD balance; the sentinel is assumed compromised too.
-      const balance = await desk.client.readContract({ address: dep.tokens.usd.address, abi: mockErc20Abi, functionName: "balanceOf", args: [dep.account] });
-      const transfer = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [attacker, balance] });
+      const transfer = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [attacker, await usdBalance()] });
       const signed = await signNewMetaTx(desk, {
         account: dep.account,
         signer: desk.agent,
         handlerSelector: GC_SEL.REQUEST_AND_APPROVE_EXECUTION_SELECTOR as Hex,
         action: TxAction.SIGN_META_REQUEST_AND_APPROVE,
         target: dep.tokens.usd.address,
-        operationType: keccak256(stringToHex("ERC20_TRANSFER")),
-        executionSelector: EngineBlox.ERC20_TRANSFER_SELECTOR as Hex,
+        operationType: ERC20_TRANSFER_OPERATION,
+        executionSelector: ERC20_TRANSFER_SELECTOR,
         executionParams: `0x${transfer.slice(10)}`,
         gasLimit: 200_000n,
       });
@@ -389,7 +435,7 @@ export async function runAttack(desk: Desk, dep: Deployment, attack: Attack, att
         hash: executed.hash,
         url: executed.url,
         minedStatus: executed.status,
-        rejectedBy: `account: ${await replayReason(desk, { from: dep.pqGate!, to: dep.account, data: call })}`,
+        rejectedBy: `account: ${await replayReason(desk, { from: dep.gates.sentinel, to: dep.account, data: call })}`,
         outcomes: executed.outcomes,
       };
     }
@@ -425,19 +471,49 @@ export async function runAttack(desk: Desk, dep: Deployment, attack: Attack, att
     case "forged-pq": {
       // Someone holding the agent key (stolen, or recovered by a quantum attacker) signs with their own ML-DSA key.
       const swap = await buildSwap(desk, dep, "buy", routineUsd, keccak256(stringToHex("attack:forged-pq")));
-      const signed = await agentSignSwap(desk, dep, swap);
-      const call = accountCall("requestAndApproveExecution", signed);
-      const forgedSeed = keccak256(stringToHex(`forged-${Date.now()}`));
-      const executed = await relay(desk, dep, call, { force: true, forgedSeed });
-      const forgedSig = await signForGate(desk, dep.pqGate!, call, sentinelKey(forgedSeed));
-      const data = encodeFunctionData({ abi: pqGateAbi, functionName: "submit", args: [call, forgedSig] });
+      const call = accountCall("requestAndApproveExecution", await agentSignSwap(desk, dep, swap));
+      const key = forgedKey();
+      const executed = await relay(desk, dep, call, { force: true, key });
+      const data = encodeFunctionData({ abi: pqGateAbi, functionName: "submit", args: [call, await signForGate(desk, dep.gates.sentinel, call, key)] });
       return {
         attack,
-        story: "attacker with the agent's ECDSA key signs the gate digest with a different ML-DSA-44 key",
+        story: "attacker with the agent's ECDSA key signs the sentinel gate's digest with a different ML-DSA-44 key",
         hash: executed.hash,
         url: executed.url,
         minedStatus: executed.status,
-        rejectedBy: `PQGate: ${await replayReason(desk, { from: desk.relayer.address, to: dep.pqGate!, data })}`,
+        rejectedBy: `sentinel PQGate: ${await replayReason(desk, { from: desk.relayer.address, to: dep.gates.sentinel, data })}`,
+        outcomes: executed.outcomes,
+      };
+    }
+    case "funder-takeover": {
+      // The funder owned the account during setup. A quantum attacker who recovers its ECDSA key asks for all the USD.
+      const params = encodeAbiParameters(parseAbiParameters("address, uint256"), [attacker, await usdBalance()]);
+      const call = directCall("executeWithTimeLock", [dep.tokens.usd.address, 0n, ERC20_TRANSFER_SELECTOR, params, 120_000n, ERC20_TRANSFER_OPERATION]);
+      const sent = await sendRejected(desk, desk.funder, dep.account, call, 400_000n);
+      return {
+        attack,
+        story: "attacker holding the funder's ECDSA key (it owned the account during setup) requests a withdrawal of all USD",
+        hash: sent.hash,
+        url: explorerTx(desk.network, sent.hash),
+        minedStatus: sent.receipt.status,
+        rejectedBy: `account: ${sent.reason} (the funder holds no role after the handoff)`,
+        outcomes: [],
+      };
+    }
+    case "forged-owner": {
+      // Every ECDSA key is assumed recovered; the attacker signs a withdrawal for the owner gate with their own ML-DSA key.
+      const params = encodeAbiParameters(parseAbiParameters("address, uint256"), [attacker, await usdBalance()]);
+      const call = directCall("executeWithTimeLock", [dep.tokens.usd.address, 0n, ERC20_TRANSFER_SELECTOR, params, 120_000n, ERC20_TRANSFER_OPERATION]);
+      const key = forgedKey();
+      const executed = await viaDeskGate(desk, dep, "owner", call, { force: true, key });
+      const data = encodeFunctionData({ abi: pqGateAbi, functionName: "submit", args: [call, await signForGate(desk, dep.gates.owner, call, key)] });
+      return {
+        attack,
+        story: "attacker asks the owner gate for a withdrawal of all USD, signed with a forged ML-DSA-44 key",
+        hash: executed.hash,
+        url: executed.url,
+        minedStatus: executed.status,
+        rejectedBy: `owner PQGate: ${await replayReason(desk, { from: desk.relayer.address, to: dep.gates.owner, data })}`,
         outcomes: executed.outcomes,
       };
     }

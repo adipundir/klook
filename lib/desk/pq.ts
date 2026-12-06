@@ -1,9 +1,10 @@
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { bytesToHex, hexToBytes, keccak256, parseAbi, type Address, type Hex, type TransactionReceipt } from "viem";
 import { pqGateAbi } from "../abis";
+import type { GateRole } from "../deployments";
 import { deployArtifact } from "./artifacts";
 import type { Actor, Desk } from "./context";
-import { secret } from "./env";
+import { secret, type SeedName } from "./env";
 
 const ML_DSA_44_SET = 0;
 /** Fixed gas for forced submissions: ~2.7M fast-path verify plus the account call (measured ~3.4M in total). */
@@ -20,11 +21,20 @@ export interface MldsaKey {
   secretKey: Uint8Array;
 }
 
-/** The sentinel's ML-DSA-44 key, derived from SENTINEL_MLDSA_SEED (or an explicit seed for attack demos). */
-export function sentinelKey(seed: Hex = secret("SENTINEL_MLDSA_SEED")): MldsaKey {
+const SEEDS: Record<GateRole, SeedName> = {
+  sentinel: "SENTINEL_MLDSA_SEED",
+  owner: "OWNER_MLDSA_SEED",
+  recovery: "RECOVERY_MLDSA_SEED",
+};
+
+/** ML-DSA-44 key from a 32-byte seed (FIPS 204 deterministic key generation). */
+export function keyFromSeed(seed: Hex): MldsaKey {
   const { publicKey, secretKey } = ml_dsa44.keygen(hexToBytes(seed));
   return { publicKey: bytesToHex(publicKey), secretKey };
 }
+
+/** The ML-DSA-44 key of one PQGate, from its seed in the desk's env file. */
+export const gateKey = (role: GateRole): MldsaKey => keyFromSeed(secret(SEEDS[role]));
 
 /** Deploys the ML-DSA-44 verifier and the key factory it reads precomputed keys from. */
 export async function deployMldsaVerifier(desk: Desk) {
@@ -36,13 +46,13 @@ export async function deployMldsaVerifier(desk: Desk) {
 /** Registers the key's precomputed data so each verification takes the fast path (~2.7M gas instead of ~5.9M). */
 export async function registerMldsaKey(desk: Desk, factory: Address, key: MldsaKey) {
   const register = async (functionName: "registerA" | "registerT", gas: bigint) => {
-    const hash = await desk.owner.wallet.writeContract({
+    const hash = await desk.funder.wallet.writeContract({
       address: factory,
       abi: keyFactoryAbi,
       functionName,
       args: [ML_DSA_44_SET, key.publicKey],
       gas,
-      account: desk.owner.account,
+      account: desk.funder.account,
       chain: desk.chain,
     });
     await mustSucceed(desk, hash, functionName);
@@ -71,7 +81,7 @@ async function mustSucceed(desk: Desk, hash: Hex, label: string): Promise<Transa
 }
 
 /** ML-DSA-44 signature over the gate's digest for `call` at its current nonce. */
-export async function signForGate(desk: Desk, gate: Address, call: Hex, key: MldsaKey = sentinelKey()): Promise<Hex> {
+export async function signForGate(desk: Desk, gate: Address, call: Hex, key: MldsaKey): Promise<Hex> {
   const digest = await desk.client.readContract({ address: gate, abi: pqGateAbi, functionName: "digest", args: [call] });
   return bytesToHex(ml_dsa44.sign(hexToBytes(digest), key.secretKey));
 }

@@ -39,14 +39,14 @@ export function artifact(contractName: string, sourceFile = `${contractName}.sol
   throw new Error(`${file} is not a deployable Foundry artifact`);
 }
 
-/** Deploys a Foundry artifact from the owner key and waits for the receipt. */
+/** Deploys a Foundry artifact from the funder key and waits for the receipt. */
 export async function deployArtifact(
   desk: Desk,
   name: string,
   args: readonly unknown[],
 ): Promise<{ address: Address; hash: Hex }> {
   const { abi, bytecode } = artifact(name);
-  const hash = await desk.owner.wallet.deployContract({ abi, bytecode, args, account: desk.owner.account, chain: desk.chain });
+  const hash = await desk.funder.wallet.deployContract({ abi, bytecode, args, account: desk.funder.account, chain: desk.chain });
   const receipt = await desk.client.waitForTransactionReceipt({ hash });
   if (receipt.status !== "success" || !receipt.contractAddress) throw new Error(`deploy ${name} ${hash} failed`);
   return { address: receipt.contractAddress, hash };

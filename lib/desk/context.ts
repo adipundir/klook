@@ -15,7 +15,7 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { baseSepolia } from "viem/chains";
 import { rpcFetch } from "../chain";
-import { resolveNetwork, type Deployment, type NetworkConfig, type NetworkName } from "../deployments";
+import { resolveNetwork, type Deployment, type NetworkConfig, type NetworkName, type PqGates } from "../deployments";
 import { secret, setting, type KeyName } from "./env";
 import { deskCommand, deskPath } from "./home";
 
@@ -31,9 +31,8 @@ export interface Desk {
   chain: Chain;
   rpcUrl: string;
   client: PublicClient;
-  owner: Actor;
-  broadcaster: Actor;
-  recovery: Actor;
+  /** ECDSA: pays gas and deploys; owns the account only until setup hands ownership to the owner PQGate. */
+  funder: Actor;
   agent: Actor;
   relayer: Actor;
 }
@@ -66,9 +65,7 @@ export function createDesk(networkName?: string): Desk {
     chain,
     rpcUrl,
     client,
-    owner: actor("owner", "OWNER_PRIVATE_KEY"),
-    broadcaster: actor("setup broadcaster", "BROADCASTER_PRIVATE_KEY"),
-    recovery: actor("recovery", "RECOVERY_PRIVATE_KEY"),
+    funder: actor("funder", "FUNDER_PRIVATE_KEY"),
     agent: actor("agent", "AGENT_PRIVATE_KEY"),
     relayer: actor("sentinel relayer", "SENTINEL_GAS_PRIVATE_KEY"),
   };
@@ -78,31 +75,36 @@ export function createDesk(networkName?: string): Desk {
 export type SetupState = Partial<Omit<Deployment, "txs">> & {
   txs: Record<string, Hex>;
   steps: Record<string, boolean>;
+  /** Deterministic BasicFactory slot of the funder, fixed before the gates are deployed against its address. */
+  mintIndex?: string;
+  /** Gates deployed so far (each is its own resumable step). */
+  gateAddresses?: Partial<PqGates>;
 };
 
 /**
- * Tops `actor` up from the owner so it can pay for `gasUnits` at the current max fee.
- * Throws with the owner address when the owner cannot cover it (fund it from a faucet).
+ * Tops `actor` up from the funder so it can pay for `gasUnits` at the current max fee.
+ * Throws with the funder address when the funder cannot cover it (fund it from a faucet).
  */
 export async function ensureGas(desk: Desk, actor: Actor, gasUnits: bigint): Promise<void> {
   const { maxFeePerGas } = await desk.client.estimateFeesPerGas();
   const need = (gasUnits * maxFeePerGas * 12n) / 10n; // +20% for Base's L1 data fee
   const have = await desk.client.getBalance({ address: actor.address });
-  if (have >= need || actor.address === desk.owner.address) return;
+  if (have >= need || actor.address === desk.funder.address) return;
   const topUp = need - have;
-  const ownerBalance = await desk.client.getBalance({ address: desk.owner.address });
-  if (ownerBalance < topUp + 21_000n * maxFeePerGas) {
+  const funderBalance = await desk.client.getBalance({ address: desk.funder.address });
+  if (funderBalance < topUp + 21_000n * maxFeePerGas) {
     throw new Error(
-      `the ${actor.label} needs ${formatEther(topUp)} ETH for gas but the owner holds ${formatEther(ownerBalance)}; ` +
-        `send Base Sepolia ETH to the owner ${desk.owner.address}`,
+      `the ${actor.label} needs ${formatEther(topUp)} ETH for gas but the funder holds ${formatEther(funderBalance)}; ` +
+        `send Base Sepolia ETH to the funder ${desk.funder.address}`,
     );
   }
-  const hash = await desk.owner.wallet.sendTransaction({ to: actor.address, value: topUp, account: desk.owner.account, chain: desk.chain });
+  const hash = await desk.funder.wallet.sendTransaction({ to: actor.address, value: topUp, account: desk.funder.account, chain: desk.chain });
   await desk.client.waitForTransactionReceipt({ hash });
 }
 
+/** v2 keeps its own progress file: a v1 desk's finished steps must not be skipped by the v2 pipeline. */
 function statePath(network: NetworkConfig): string {
-  return deskPath(".desk", `state-${network.name}.json`);
+  return deskPath(".desk", `state-${network.name}-v2.json`);
 }
 
 export function loadState(network: NetworkConfig): SetupState {
@@ -117,23 +119,31 @@ export function saveState(network: NetworkConfig, state: SetupState): void {
   writeFileSync(file, JSON.stringify(state, null, 2) + "\n");
 }
 
-const deploymentFile = (network: NetworkName) => deskPath("deployments", `${network}.json`);
+const deploymentFile = (network: NetworkName, suffix = "") => deskPath("deployments", `${network}${suffix}.json`);
 
-/** The deployment `setup` wrote for this network, or null before setup. */
+/** The v2 deployment `setup` wrote for this network, or null before setup (a v1 file does not count). */
 export function findDeployment(network: NetworkConfig): Deployment | null {
   const file = deploymentFile(network.name);
-  return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Deployment) : null;
+  if (!existsSync(file)) return null;
+  const deployment = JSON.parse(readFileSync(file, "utf8")) as Deployment | { version?: undefined };
+  return deployment.version === 2 ? deployment : null;
 }
 
 export function readDeployment(network: NetworkConfig): Deployment {
   const deployment = findDeployment(network);
-  if (!deployment) throw new Error(`No deployment for ${network.name}. Run \`${deskCommand("setup")}\` first.`);
+  if (!deployment) throw new Error(`No post-quantum (v2) desk on ${network.name}. Run \`${deskCommand("setup")}\` first.`);
   return deployment;
 }
 
+/** Writes the v2 deployment; a v1 file in its place is kept as `<network>-v1.json` (the site still finds that desk). */
 export function writeDeployment(deployment: Deployment): void {
   const file = deploymentFile(deployment.network);
   mkdirSync(path.dirname(file), { recursive: true });
+  if (existsSync(file)) {
+    const previous: unknown = JSON.parse(readFileSync(file, "utf8"));
+    const isV1 = typeof previous === "object" && previous !== null && !("version" in previous);
+    if (isV1) writeFileSync(deploymentFile(deployment.network, "-v1"), JSON.stringify(previous, null, 2) + "\n");
+  }
   writeFileSync(file, JSON.stringify(deployment, null, 2) + "\n");
 }
 

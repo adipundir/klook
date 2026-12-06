@@ -51,29 +51,47 @@ export interface TokenInfo {
   feed: Address | null;
 }
 
+/**
+ * Every protected Bloxchain role on a v2 desk is held by a PQGate: a contract that acts on the account only
+ * with an ML-DSA-44 (FIPS 204) signature verified on-chain, each with its own key.
+ */
+export interface PqGates {
+  /** Broadcaster: submits the agent's trades with the sentinel's co-signature. */
+  sentinel: Address;
+  /** Owner, and a second broadcaster: cancels or approves held trades and requests withdrawals with the owner key. */
+  owner: Address;
+  /** Recovery: vetoes held actions and can take over ownership after the time lock, with a cold key. */
+  recovery: Address;
+}
+
+export type GateRole = keyof PqGates;
+
 /** Written by the desk's `setup`; read by every desk command and by the site's wallet lookup. */
 export interface Deployment {
+  /** 2: post-quantum native (owner, recovery and broadcasters are PQGates). */
+  version: 2;
   network: NetworkName;
   chainId: number;
   deployedAt: string;
   /** Bloxchain BasicAccount minted by the official BasicFactory. */
   account: Address;
   tradeGuard: Address;
-  /** Null until the broadcaster role has been rotated to the post-quantum gate. */
-  pqGate: Address | null;
-  mldsa: { verifier: Address; keyFactory: Address; publicKeyHash: Hex } | null;
+  gates: PqGates;
+  /** ML-DSA-44 verifier, its key factory, and keccak256 of each gate's public key. */
+  mldsa: { verifier: Address; keyFactory: Address; keys: Record<GateRole, Hex> };
   tokens: { usd: TokenInfo; eth: TokenInfo };
   pool: { address: Address; fee: number };
   actors: {
-    owner: Address;
+    /** ECDSA: pays gas and owned the account during setup only; holds no role afterwards. */
+    funder: Address;
+    /** ECDSA: the agent's meta-transaction signer (Bloxchain verifies signers with ecrecover). */
     agent: Address;
-    recovery: Address;
-    setupBroadcaster: Address;
+    /** ECDSA: pays gas for gate submissions; holds no role. */
     sentinelRelayer: Address;
   };
   /** Custom role created for the agent (keccak256 of the role name). */
   traderRole: { name: string; hash: Hex };
-  /** Labelled transaction hashes from setup, for the README and the dashboard. */
+  /** Labelled transaction hashes from setup, for the README and the site. */
   txs: Record<string, Hex>;
 }
 
