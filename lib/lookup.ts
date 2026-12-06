@@ -27,6 +27,7 @@ import { ERC20_TRANSFER_SELECTOR, selectorOf } from "./desk/functions";
 /** How many deterministic mint indexes per wallet are probed (setup mints at the wallet's next free index). */
 const DISCOVERY_INDEXES = 16n;
 const SWAP_PARAMS = parseAbiParameters("address, address, uint24, uint256, uint256, bytes32");
+const ROUTED_PARAMS = parseAbiParameters("address, address, uint256, uint256, bytes32, bytes, bytes[], uint256");
 const TRANSFER_PARAMS = parseAbiParameters("address, uint256");
 
 export interface TokenHolding {
@@ -54,6 +55,8 @@ interface RecordBase {
 export interface TradeRecord extends RecordBase {
   /** `routine`: agent signed alone within the routine cap. `large`: time-locked, owner-reviewed. */
   kind: "routine" | "large";
+  /** True when the trade ran along a Universal Router route (the Uniswap API's), not SwapRouter02. */
+  routed: boolean;
   side: "buy" | "sell";
   tokenIn: { symbol: string; amount: bigint; decimals: number };
   /** Minimum the agent asked for; TradeGuard raises it to its Chainlink floor at execution. */
@@ -230,6 +233,7 @@ async function readDesk(network: NetworkConfig, account: Address): Promise<DeskV
 
   const byToken = new Map(holdings.map((h) => [h.address.toLowerCase(), h]));
   const swap = selectorOf("swap");
+  const swapRouted = selectorOf("swapRouted");
   const swapLarge = selectorOf("swapLarge");
   const activity: DeskRecord[] = [];
   for (const record of history) {
@@ -241,13 +245,24 @@ async function readDesk(network: NetworkConfig, account: Address): Promise<DeskV
       requestedAt: record.releaseTime - timeLockSec,
       releaseTime: record.releaseTime,
     };
-    if (selector === swap || selector === swapLarge) {
-      const [tokenIn, tokenOut, , amountIn, minOut, intentHash] = decodeAbiParameters(SWAP_PARAMS, record.params.executionParams);
+    if (selector === swap || selector === swapRouted || selector === swapLarge) {
+      // swap/swapLarge: (tokenIn, tokenOut, fee, amountIn, minOut, intent); swapRouted: (tokenIn, tokenOut, amountIn, minOut, intent, route…).
+      const params = record.params.executionParams;
+      let fields: readonly [Address, Address, bigint, bigint, Hex];
+      if (selector === swapRouted) {
+        const d = decodeAbiParameters(ROUTED_PARAMS, params);
+        fields = [d[0], d[1], d[2], d[3], d[4]];
+      } else {
+        const d = decodeAbiParameters(SWAP_PARAMS, params);
+        fields = [d[0], d[1], d[3], d[4], d[5]];
+      }
+      const [tokenIn, tokenOut, amountIn, minOut, intentHash] = fields;
       const tin = byToken.get(tokenIn.toLowerCase());
       const tout = byToken.get(tokenOut.toLowerCase());
       activity.push({
         ...base,
-        kind: selector === swap ? "routine" : "large",
+        kind: selector === swapLarge ? "large" : "routine",
+        routed: selector === swapRouted,
         side: tin?.stable ? "buy" : "sell",
         tokenIn: { symbol: tin?.symbol ?? tokenIn, amount: amountIn, decimals: tin?.decimals ?? 18 },
         tokenOut: { symbol: tout?.symbol ?? tokenOut, minAmount: minOut, decimals: tout?.decimals ?? 18 },

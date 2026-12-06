@@ -249,7 +249,8 @@ function Activity({ desk, now }: { desk: DeskView; now: bigint }) {
                     <RecordTitle r={r} />
                   </span>
                   <span className="text-[13px] text-mute">
-                    #{r.txId.toString()} · {r.kind} ·{" "}
+                    #{r.txId.toString()} · {r.kind}
+                    {r.kind !== "withdrawal" && r.routed ? " · Uniswap route" : ""} ·{" "}
                     <time dateTime={new Date(Number(r.requestedAt) * 1000).toISOString()} title={utc(r.requestedAt)}>
                       {now >= r.requestedAt ? ago(now - r.requestedAt) : utc(r.requestedAt)}
                     </time>
