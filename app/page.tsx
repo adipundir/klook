@@ -43,7 +43,7 @@ const reads = [
 ] as const;
 
 const acts = [
-  { name: "Uniswap", role: "Swaps", href: "https://app.uniswap.org", emoji: "🦄", tint: "bg-[#ffe9f3]" },
+  { name: "Uniswap", role: "API routes", href: "https://developers.uniswap.org", emoji: "🦄", tint: "bg-[#ffe9f3]" },
   { name: "Bloxchain", role: "Guardrails", href: "https://bloxchain.app", emoji: "🛡️", tint: "bg-[#e6f6ed]" },
 ] as const;
 
@@ -116,7 +116,7 @@ function Feature({ title, text, className = "", children }: { title: string; tex
 function Features() {
   const moves = [
     { icon: <EyeIcon />, tint: "bg-leaf", name: "Read", note: "Odds, prices, news" },
-    { icon: <SwapIcon />, tint: "bg-sky", name: "Swap", note: "Up to $25 on its own" },
+    { icon: <SwapIcon />, tint: "bg-sky", name: "Swap", note: "Up to $25, routed by Uniswap" },
     { icon: <ClockIcon />, tint: "bg-sun", name: "Ask", note: "Up to $500, you approve" },
     { icon: <CrossIcon />, tint: "bg-tomato", name: "Withdraw", note: "Never", tag: "Reverts" },
   ];
