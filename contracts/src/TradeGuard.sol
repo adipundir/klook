@@ -31,11 +31,17 @@ interface ISwapRouter02 {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
+/// @notice Uniswap Universal Router.
+interface IUniversalRouter {
+    function execute(bytes calldata commands, bytes[] calldata inputs, uint256 deadline) external payable;
+}
+
 /// @title TradeGuard — the policy adapter a governed account trades through
-/// @notice Only `account` may call. Pulls `amountIn` from the account, swaps on Uniswap v3
-///         via SwapRouter02 with the recipient pinned to the account, and enforces an asset
-///         allowlist, fee-tier allowlist, per-trade caps, a UTC-day budget for routine trades
-///         and a Chainlink-derived minimum output. USD values use 8 decimals (1e8 = $1).
+/// @notice Only `account` may call. Pulls `amountIn` from the account and swaps on Uniswap with the
+///         output paid to the account, enforcing an asset allowlist, per-trade caps, a UTC-day budget
+///         for routine trades and a Chainlink-derived minimum output. Two routes: SwapRouter02's
+///         `exactInputSingle` on an allowlisted fee tier, or a Universal Router route built off-chain
+///         (the Uniswap API), checked by its outcome. USD values use 8 decimals (1e8 = $1).
 contract TradeGuard is ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.AddressSet;
@@ -64,6 +70,7 @@ contract TradeGuard is ReentrancyGuardTransient {
 
     address public immutable account;
     address public immutable router;
+    address public immutable universalRouter;
 
     Limits private _limits;
     mapping(address token => Asset) public assets;
@@ -97,6 +104,8 @@ contract TradeGuard is ReentrancyGuardTransient {
     error DailyCapExceeded(uint256 wouldSpendUsd, uint256 capUsd);
     error StaleOracle(address feed, uint256 updatedAt);
     error BadOracleAnswer(address feed, int256 answer);
+    error RouteLeftInput(uint256 leftover);
+    error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
 
     modifier onlyAccount() {
         if (msg.sender != account) revert NotAccount(msg.sender);
@@ -106,12 +115,14 @@ contract TradeGuard is ReentrancyGuardTransient {
     constructor(
         address account_,
         address router_,
+        address universalRouter_,
         Limits memory limits_,
         AssetConfig[] memory assets_,
         uint24[] memory feeTiers_
     ) {
         account = account_;
         router = router_;
+        universalRouter = universalRouter_;
         _setLimits(limits_);
         for (uint256 i; i < assets_.length; ++i) {
             _setAsset(assets_[i].token, true, assets_[i].feed);
@@ -133,15 +144,37 @@ contract TradeGuard is ReentrancyGuardTransient {
         bytes32 intentHash
     ) external onlyAccount nonReentrant returns (uint256 amountOut) {
         (uint256 notionalUsd, uint256 floorOut) = _check(tokenIn, tokenOut, fee, amountIn);
-        Limits memory l = _limits;
-        if (notionalUsd > l.routineCapUsd) revert TradeTooLarge(notionalUsd, l.routineCapUsd);
-        uint256 day = block.timestamp / 1 days;
-        uint256 spent = day == _spentDay ? _spentUsd : 0;
-        uint256 wouldSpend = spent + notionalUsd;
-        if (wouldSpend > l.dailyCapUsd) revert DailyCapExceeded(wouldSpend, l.dailyCapUsd);
-        _spentDay = day;
-        _spentUsd = wouldSpend;
+        _spendRoutine(notionalUsd);
         amountOut = _execute(tokenIn, tokenOut, fee, amountIn, Math.max(minAmountOut, floorOut));
+        emit TradeExecuted(intentHash, tokenIn, tokenOut, amountIn, amountOut, notionalUsd, false);
+    }
+
+    /// @notice A routine trade along a Universal Router route built off-chain, such as a Uniswap API
+    ///         quote with `swapSource: UNIVERSAL_ROUTER`. `amountIn` goes straight to the router, which
+    ///         swaps its own balance per `commands`. The route is not trusted: the router must not end
+    ///         up holding more `tokenIn` than before, and the account must receive at least the oracle
+    ///         floor (and `minAmountOut`) of `tokenOut`, or the trade reverts.
+    function swapRouted(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        bytes32 intentHash,
+        bytes calldata commands,
+        bytes[] calldata inputs,
+        uint256 deadline
+    ) external onlyAccount nonReentrant returns (uint256 amountOut) {
+        (uint256 notionalUsd, uint256 floorOut) = _checkAssets(tokenIn, tokenOut, amountIn);
+        _spendRoutine(notionalUsd);
+        uint256 minOut = Math.max(minAmountOut, floorOut);
+        uint256 routerInBefore = IERC20(tokenIn).balanceOf(universalRouter);
+        uint256 outBefore = IERC20(tokenOut).balanceOf(account);
+        IERC20(tokenIn).safeTransferFrom(account, universalRouter, amountIn);
+        IUniversalRouter(universalRouter).execute(commands, inputs, deadline);
+        uint256 routerInAfter = IERC20(tokenIn).balanceOf(universalRouter);
+        if (routerInAfter > routerInBefore) revert RouteLeftInput(routerInAfter - routerInBefore);
+        amountOut = IERC20(tokenOut).balanceOf(account) - outBefore;
+        if (amountOut < minOut) revert InsufficientOutput(amountOut, minOut);
         emit TradeExecuted(intentHash, tokenIn, tokenOut, amountIn, amountOut, notionalUsd, false);
     }
 
@@ -230,14 +263,34 @@ contract TradeGuard is ReentrancyGuardTransient {
         view
         returns (uint256 notionalUsd, uint256 floorOut)
     {
+        if (!feeTierAllowed[fee]) revert FeeTierNotAllowed(fee);
+        return _checkAssets(tokenIn, tokenOut, amountIn);
+    }
+
+    function _checkAssets(address tokenIn, address tokenOut, uint256 amountIn)
+        private
+        view
+        returns (uint256 notionalUsd, uint256 floorOut)
+    {
         if (amountIn == 0) revert ZeroAmount();
         if (tokenIn == tokenOut) revert SameAsset();
         Asset memory aIn = assets[tokenIn];
         if (!aIn.allowed) revert AssetNotAllowed(tokenIn);
         Asset memory aOut = assets[tokenOut];
         if (!aOut.allowed) revert AssetNotAllowed(tokenOut);
-        if (!feeTierAllowed[fee]) revert FeeTierNotAllowed(fee);
         (notionalUsd,, floorOut) = _quote(aIn, aOut, amountIn);
+    }
+
+    /// @dev Routine trades must fit the routine cap and what is left of today's budget.
+    function _spendRoutine(uint256 notionalUsd) private {
+        Limits memory l = _limits;
+        if (notionalUsd > l.routineCapUsd) revert TradeTooLarge(notionalUsd, l.routineCapUsd);
+        uint256 day = block.timestamp / 1 days;
+        uint256 spent = day == _spentDay ? _spentUsd : 0;
+        uint256 wouldSpend = spent + notionalUsd;
+        if (wouldSpend > l.dailyCapUsd) revert DailyCapExceeded(wouldSpend, l.dailyCapUsd);
+        _spentDay = day;
+        _spentUsd = wouldSpend;
     }
 
     function _quote(Asset memory aIn, Asset memory aOut, uint256 amountIn)

@@ -50,6 +50,7 @@ interface IQuoterV2 {
 /// Fork tests against the real Uniswap v3 deployment and Chainlink ETH/USD feed on Base Sepolia.
 contract TradeGuardForkTest is Test {
     address constant ROUTER = 0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4;
+    address constant UNIVERSAL_ROUTER = 0x8702463e73f74d0b6765aBceb314Ef07aCb92650;
     address constant QUOTER = 0xC5290058841028F1614F3A6F0F5816cAd0df5E27;
     address constant POSITION_MANAGER = 0x27F971cb582BF9E50F397e4d29a5C7A34f11faA2;
     address constant ETH_USD = 0x4aDC67696bA383F43DD60A9e78F2C97Fbbfc7cb1;
@@ -96,6 +97,7 @@ contract TradeGuardForkTest is Test {
         guard = new TradeGuard(
             account,
             ROUTER,
+            UNIVERSAL_ROUTER,
             TradeGuard.Limits(ROUTINE_CAP, LARGE_CAP, DAILY_CAP, SLIPPAGE_BPS, MAX_ORACLE_AGE),
             cfg,
             tiers
@@ -171,6 +173,32 @@ contract TradeGuardForkTest is Test {
         );
     }
 
+    // Universal Router 2.1 encoding, as the Uniswap API returns it with `swapSource: UNIVERSAL_ROUTER`: one
+    // V3_SWAP_EXACT_IN command spending the router's own balance (payerIsUser = false), no per-hop price limits.
+    bytes1 constant V3_SWAP_EXACT_IN = 0x00;
+    uint256 constant CONTRACT_BALANCE = 1 << 255;
+
+    function _route(address tokenIn, address tokenOut, address recipient, uint256 amount)
+        internal
+        pure
+        returns (bytes memory commands, bytes[] memory inputs)
+    {
+        commands = abi.encodePacked(V3_SWAP_EXACT_IN);
+        inputs = new bytes[](1);
+        inputs[0] = abi.encode(
+            recipient, amount, uint256(0), abi.encodePacked(tokenIn, FEE, tokenOut), false, new uint256[](0)
+        );
+    }
+
+    function _swapRouted(address tokenIn, address tokenOut, uint256 amountIn, address recipient, uint256 routeAmount)
+        internal
+        returns (uint256)
+    {
+        (bytes memory commands, bytes[] memory inputs) = _route(tokenIn, tokenOut, recipient, routeAmount);
+        vm.prank(account);
+        return guard.swapRouted(tokenIn, tokenOut, amountIn, 0, keccak256("routed"), commands, inputs, block.timestamp);
+    }
+
     // ---------------------------------------------------------------- happy paths
 
     function test_swap_landsOutputAtAccount() public {
@@ -227,6 +255,7 @@ contract TradeGuardForkTest is Test {
         assertEq(age, MAX_ORACLE_AGE);
         assertEq(guard.account(), account);
         assertEq(guard.router(), ROUTER);
+        assertEq(guard.universalRouter(), UNIVERSAL_ROUTER);
 
         (bool allowed, address feed, uint8 decimals) = guard.assets(address(weth));
         assertTrue(allowed);
@@ -374,6 +403,103 @@ contract TradeGuardForkTest is Test {
         vm.expectRevert(bytes("Too little received"));
         guard.swap(address(weth), address(usdc), FEE, amountIn, 0, bytes32(0));
         assertEq(guard.spentTodayUsd(), 0);
+    }
+
+    // ---------------------------------------------------------------- routed path (Universal Router)
+
+    function test_swapRouted_paysAccountAndSharesTheBudget() public {
+        uint256 amountIn = _usdc(ROUTINE_CAP);
+        uint256 expectedOut = _quote(address(usdc), address(weth), amountIn);
+        uint256 wethBefore = weth.balanceOf(account);
+        uint256 usdcBefore = usdc.balanceOf(account);
+        (bytes memory commands, bytes[] memory inputs) = _route(address(usdc), address(weth), account, CONTRACT_BALANCE);
+        vm.expectEmit(true, true, true, true, address(guard));
+        emit TradeExecuted(keccak256("routed"), address(usdc), address(weth), amountIn, expectedOut, ROUTINE_CAP, false);
+        vm.prank(account);
+        uint256 out = guard.swapRouted(
+            address(usdc), address(weth), amountIn, 0, keccak256("routed"), commands, inputs, block.timestamp
+        );
+
+        assertEq(out, expectedOut);
+        assertEq(weth.balanceOf(account) - wethBefore, expectedOut);
+        assertEq(usdcBefore - usdc.balanceOf(account), amountIn);
+        assertEq(usdc.balanceOf(UNIVERSAL_ROUTER), 0);
+        assertEq(usdc.balanceOf(address(guard)), 0);
+        assertEq(weth.balanceOf(address(guard)), 0);
+        // Routine trades share one budget, whichever route they take.
+        assertEq(guard.spentTodayUsd(), ROUTINE_CAP);
+        _swap(address(usdc), address(weth), amountIn);
+        vm.prank(account);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.DailyCapExceeded.selector, 3 * ROUTINE_CAP, DAILY_CAP));
+        guard.swapRouted(address(usdc), address(weth), amountIn, 0, bytes32(0), commands, inputs, block.timestamp);
+    }
+
+    function test_swapRouted_wethToUsdc() public {
+        uint256 amountIn = 0.02e18;
+        (,, uint256 floorOut) = guard.quote(address(weth), address(usdc), amountIn);
+        uint256 out = _swapRouted(address(weth), address(usdc), amountIn, account, CONTRACT_BALANCE);
+        assertGe(out, floorOut);
+        assertEq(guard.spentTodayUsd(), amountIn * ethPrice8 / 1e18);
+    }
+
+    function test_swapRouted_revertsWhenRoutePaysSomeoneElse() public {
+        address attacker = makeAddr("attacker");
+        uint256 amountIn = _usdc(50e8);
+        (,, uint256 floorOut) = guard.quote(address(usdc), address(weth), amountIn);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.InsufficientOutput.selector, 0, floorOut));
+        _swapRouted(address(usdc), address(weth), amountIn, attacker, CONTRACT_BALANCE);
+        assertEq(weth.balanceOf(attacker), 0);
+        assertEq(guard.spentTodayUsd(), 0);
+    }
+
+    function test_swapRouted_revertsWhenRouteLeavesInputBehind() public {
+        uint256 amountIn = _usdc(50e8);
+        // The route swaps only half of what the guard paid in; the rest would sit in the router for anyone to sweep.
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.RouteLeftInput.selector, amountIn / 2));
+        _swapRouted(address(usdc), address(weth), amountIn, account, amountIn / 2);
+        // An empty route swaps nothing at all.
+        vm.prank(account);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.RouteLeftInput.selector, amountIn));
+        guard.swapRouted(address(usdc), address(weth), amountIn, 0, bytes32(0), "", new bytes[](0), block.timestamp);
+    }
+
+    function test_swapRouted_oracleFloorAndMinimumApply() public {
+        uint256 amountIn = _usdc(50e8);
+        uint256 expectedOut = _quote(address(usdc), address(weth), amountIn);
+        (bytes memory commands, bytes[] memory inputs) = _route(address(usdc), address(weth), account, CONTRACT_BALANCE);
+        vm.prank(account);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.InsufficientOutput.selector, expectedOut, expectedOut + 1));
+        guard.swapRouted(address(usdc), address(weth), amountIn, expectedOut + 1, bytes32(0), commands, inputs, block.timestamp);
+
+        // Push the pool ~10% under Chainlink: selling kWETH along any route now pays less than the oracle floor.
+        address whale = makeAddr("whale");
+        weth.mint(whale, 1_000e18);
+        vm.startPrank(whale);
+        weth.approve(ROUTER, type(uint256).max);
+        ISwapRouter02(ROUTER).exactInputSingle(
+            ISwapRouter02.ExactInputSingleParams(address(weth), address(usdc), FEE, whale, 1_000e18, 0, 0)
+        );
+        vm.stopPrank();
+        uint256 sellIn = 0.02e18;
+        (,, uint256 floorOut) = guard.quote(address(weth), address(usdc), sellIn);
+        uint256 poolOut = _quote(address(weth), address(usdc), sellIn);
+        assertLt(poolOut, floorOut);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.InsufficientOutput.selector, poolOut, floorOut));
+        _swapRouted(address(weth), address(usdc), sellIn, account, CONTRACT_BALANCE);
+    }
+
+    function test_swapRouted_capsAndAccessApply() public {
+        (bytes memory commands, bytes[] memory inputs) = _route(address(usdc), address(weth), account, CONTRACT_BALANCE);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.NotAccount.selector, address(this)));
+        guard.swapRouted(address(usdc), address(weth), 1e6, 0, bytes32(0), commands, inputs, block.timestamp);
+
+        vm.startPrank(account);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.TradeTooLarge.selector, 1_000e8, ROUTINE_CAP));
+        guard.swapRouted(address(usdc), address(weth), _usdc(1_000e8), 0, bytes32(0), commands, inputs, block.timestamp);
+        MockERC20 other = new MockERC20("Other", "OTH", 18);
+        vm.expectRevert(abi.encodeWithSelector(TradeGuard.AssetNotAllowed.selector, address(other)));
+        guard.swapRouted(address(usdc), address(other), 1e6, 0, bytes32(0), commands, inputs, block.timestamp);
+        vm.stopPrank();
     }
 
     // ---------------------------------------------------------------- configuration
