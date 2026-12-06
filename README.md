@@ -1,38 +1,73 @@
-# klook: a governed autonomous trading desk
+# klook: your Claude trades, the chain decides
 
-An autonomous ETH/USD trading agent that runs in **your own Claude** through a Claude skill. Its funds sit in a **Bloxchain governed account**, it trades on **Uniswap v3**, and every autonomous trade also needs a **post-quantum (ML-DSA-44, FIPS 204) co-signature** that is verified on-chain. No single key can move funds on its own: not the model, not the sentinel, and not a quantum attacker who recovers ECDSA keys.
+An autonomous ETH/USD trading agent that runs in **your own Claude** through a Claude skill. Its funds sit in a **Bloxchain governed account**, it trades on **Uniswap v3** through a policy contract, and **every key that governs the funds is post-quantum**: the account's owner, recovery and both broadcasters are **PQGates**, contracts that act only with an **ML-DSA-44 (FIPS 204)** signature verified on-chain. The agent's own key is the only classical (ECDSA) key left, because Bloxchain verifies signers with `ecrecover`, and nothing it signs lands without an ML-DSA-44 co-signature.
 
-Built for ETHGlobal Agentic Markets (Bloxchain and Uniswap tracks). Network: **Base Sepolia (84532)**.
+Built for ETHGlobal Agentic Markets: **Bloxchain (ParticleCS)** and **Uniswap Foundation** tracks. Network: **Base Sepolia (84532)**.
 
-The website (`npm run dev`) is a landing page: what klook is, how to install the skill, the live testnet proof, and a **desk lookup**. Paste a desk account or the wallet that owns it, and `/desk?address=…` shows that desk's guardrails, holdings and every trade the agent requested (completed, held, cancelled or refused), read straight from Bloxchain's on-chain records.
+The website (`npm run dev`) is a landing page with a one-line install and a **desk lookup**: paste a desk account or the wallet behind it, and `/desk?address=…` shows its limits, holdings, which signature scheme holds each protected role, and every trade the agent requested (completed, held, cancelled, vetoed or refused), read from Bloxchain's on-chain records.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  subgraph Local["Your machine (your Claude)"]
-    C[Claude + klook-desk skill] -->|intent + thesis| A[Agent key<br/>ECDSA, KLOOK_TRADER role]
+  subgraph Local["Your machine"]
+    C[Claude + klook-desk skill] -->|intent + thesis| A[Agent key<br/>ECDSA, KLOOK_TRADER]
     A -->|signed meta-tx| S[Sentinel<br/>deterministic checks<br/>ML-DSA-44 key]
+    O[You: owner<br/>ML-DSA-44 key]
+    R[You, offline: recovery<br/>ML-DSA-44 key]
   end
-  S -->|"submit(call, ML-DSA sig)"| G[PQGate<br/>sole broadcaster<br/>verifies FIPS 204 on-chain]
-  G -->|requestAndApproveExecution| B[Bloxchain account<br/>roles, allowlist, 24h time lock]
-  B -->|"TradeGuard.swap"| T[TradeGuard<br/>caps, assets, oracle floor,<br/>recipient = account]
+  S -->|"submit(call, sig)"| SG[Sentinel PQGate<br/>broadcaster]
+  O -->|"approve, cancel, withdraw"| OG[Owner PQGate<br/>owner + broadcaster]
+  R -->|"veto, take over"| RG[Recovery PQGate<br/>recovery]
+  SG --> B[Bloxchain account<br/>roles, allowlists, 24h time lock]
+  OG --> B
+  RG --> B
+  B -->|"TradeGuard.swap / swapLarge"| T[TradeGuard<br/>caps, assets, oracle floor,<br/>recipient = account]
   T -->|exactInputSingle| U[Uniswap v3 pool]
-  O[Owner: bloxchain.app or CLI] -->|approve or cancel held requests| B
 ```
 
-| Actor | Key | What it can do on-chain |
-|---|---|---|
-| Agent (Claude via the skill) | ECDSA, custom role `KLOOK_TRADER` | Sign a one-signature request for `TradeGuard.swap` only. Post a time-locked request for `TradeGuard.swapLarge`. Nothing else. |
-| Sentinel (local, deterministic code) | ML-DSA-44 | Nothing directly. PQGate, the account's only broadcaster, forwards a call only with the sentinel's signature over that exact call. |
-| Owner | ECDSA | Approve or cancel held requests; owns policy. Every policy change is itself a governed request. |
-| `TradeGuard` contract | none | Swap on Uniswap v3 with the output paid to the account; allowed assets and fee tier; routine $25, large $500 and daily $100 caps; a Chainlink-derived minimum output. |
+| Key | Scheme | Holds on the account | What it can do |
+|---|---|---|---|
+| Agent (Claude via the skill) | ECDSA | custom role `KLOOK_TRADER` | Sign a swap up to $25, request a larger one, sign an early approval. Each lands only through a PQGate, so it always needs an ML-DSA-44 signature too. |
+| Sentinel (local, deterministic code) | ML-DSA-44 | the **sentinel PQGate** is a broadcaster | Co-sign a routine trade after re-checking caps, budget, pool vs oracle, rate limit and a dry run. |
+| Owner (you) | ML-DSA-44 | the **owner PQGate** is owner and a second broadcaster | Approve held trades early, cancel them, approve them after 24h, request withdrawals (24h), rotate the sentinel gate (24h). |
+| Recovery (you, offline) | ML-DSA-44 | the **recovery PQGate** is recovery | Veto any held trade or withdrawal; take ownership after the 24h lock. |
+| Funder | ECDSA | **nothing** after setup (checked on-chain) | Pays gas. It owned the account for the minute of setup. |
+| Relayer | ECDSA | nothing | Pays gas for gate submissions; anyone may relay. |
 
-**Routine trade (≤ $25).** Claude reads live signals and decides. The agent key signs a Bloxchain meta-transaction for `TradeGuard.swap`. The sentinel re-derives everything from the signed bytes, checks caps, the daily budget, the pool against the oracle and a rate limit, and simulates the call. It then signs `PQGate.digest(call)` with ML-DSA-44. PQGate verifies that signature on-chain (about 2.7M gas) and calls the account, which checks roles and the allowlist and executes the swap.
+`TradeGuard` is the only swap path: output always paid to the account, allowlisted assets and fee tier, $25 routine, $500 large and $100 daily caps, and a Chainlink-derived minimum output on `SwapRouter02.exactInputSingle`.
 
-**Large trade (> $25, ≤ $500).** The agent can only post a request on the time-locked path. It waits for the owner, who can approve it now with a signed approval (relayed through PQGate) or cancel it. Nobody can execute it before 24h without the owner's signature.
+**Routine trade (≤ $25).** The agent signs a Bloxchain meta-transaction for `TradeGuard.swap`. The sentinel re-derives everything from the signed bytes, then signs the sentinel gate's digest with ML-DSA-44. The gate verifies it on-chain (about 2.7M gas) and calls the account, which checks roles and the allowlist and executes.
 
-**Signals, on-chain and off.** Before each trade Claude reads:
+**Held trade (> $25, ≤ $500).** The agent can only post a time-locked request. The owner can approve it now (the agent signs the approval, and only the owner gate submits it, with the owner's ML-DSA-44 signature), cancel it, or approve it after 24h. The recovery can veto it.
+
+**Withdrawal.** Only the owner gate can request one; it waits out the 24h lock, and the recovery can veto it until then.
+
+### What a quantum attacker gets
+
+Assume an attacker who can recover any secp256k1 private key from its public key, so every ECDSA key above.
+
+| The attacker... | Result on-chain |
+|---|---|
+| signs a swap with the agent's key and a forged ML-DSA-44 key | sentinel PQGate `BadSignature` (`forged-pq`) |
+| signs a withdrawal for the owner gate with a forged ML-DSA-44 key | owner PQGate `BadSignature` (`forged-owner`) |
+| uses the funder key that owned the account during setup | account `NoPermission`: the funder holds no role (`funder-takeover`) |
+| replays harvested signatures | every gate digest binds the chain, the gate, the account, a nonce and the exact call; Bloxchain meta-transactions carry per-signer nonces and deadlines |
+
+So funds move only with an ML-DSA-44 signature verified on-chain. The residual risk is an attacker who *also* controls the sentinel machine: they get routine trades inside TradeGuard's caps, paid back to the account. They still can't withdraw or change policy.
+
+### How ownership becomes post-quantum
+
+Bloxchain mints with the sending address as owner, and its configuration batches need an `ecrecover` owner signature. So a throwaway ECDSA funder configures the account first and then hands every protected role to a gate, without waiting out the 24h lock (`lib/desk/setup.ts`):
+
+1. Deploy the three gates against the account's address, predicted from a deterministic `cloneBloxDeterministic` slot.
+2. Mint with the funder as owner, the **sentinel gate as broadcaster** and the **owner gate as recovery**.
+3. The funder signs the guard batch, role batch and TradeGuard allowances; the sentinel gate submits them.
+4. The funder adds the owner gate as a second broadcaster (request, then signed approval).
+5. The owner gate, as recovery, calls `transferOwnershipRequest()` with the owner's ML-DSA-44 key. The funder moves recovery to the recovery gate, then signs `transferOwnershipApprovalWithMetaTx`. Ownership goes to the address recorded at request time: the owner gate.
+6. Setup reads the account back and fails unless owner, recovery and both broadcasters are gates and `getWalletRoles(funder)` is empty.
+
+### Signals, on-chain and off
 
 | Source | How | What it gives |
 |---|---|---|
@@ -41,84 +76,79 @@ flowchart LR
 | [fomo](https://fomo.family) | [fomoapi.io](https://fomoapi.io), an unofficial fomo.family API, with a free `FOMO_API_KEY` (`npm run desk -- fomo trending`) | What fomo traders are buying: trending and most-held boards, trader theses |
 | The open web | Claude's own web search and fetch tools, as the skill instructs | ETH and crypto news from the last 24 hours, used as confirmation or veto only |
 
-The thesis, the evidence URLs (`--sources`) and the signal snapshot are hashed into the trade intent, and that hash goes on-chain in TradeGuard's `TradeExecuted` event. Polymarket and fomo are signal sources; the agent trades only on Uniswap v3 through its governed account.
+The thesis, the evidence URLs (`--sources`) and the signal snapshot are hashed into the trade intent, and the hash goes on-chain in TradeGuard's `TradeExecuted` event.
 
-**Rejected on-chain.** `npm run desk -- attack all` lands four attacks as real transactions:
+### Rejected on-chain
+
+`npm run desk -- attack all` lands six attacks as real transactions:
 
 | Attack | Rejected by |
 |---|---|
-| The agent submits its own signed swap, skipping the sentinel and the gate | Account: `NoPermission(agent)`. The agent is not a broadcaster. |
-| A prompt-injected agent signs `transfer(attacker, all USD)` and the sentinel co-signs | Account: `NoPermission`. No role holds ERC-20 `transfer`, and the token is not allowlisted for it. |
-| A swap at 10× the routine cap, co-signed by a compromised sentinel | TradeGuard `TradeTooLarge`. The account records the request as `FAILED`. |
-| The agent's ECDSA key plus a different ML-DSA-44 key | PQGate `BadSignature()` |
+| `agent-direct`: the agent submits its own signed swap, skipping the sentinel and the gates | account `NoPermission(agent)`: the agent is not a broadcaster |
+| `drain`: a prompt-injected agent signs `transfer(attacker, all USD)` and the sentinel co-signs | account `NoPermission`: the agent's role has no grant for `transfer` |
+| `oversize`: a swap at 10× the routine cap, co-signed by a compromised sentinel | TradeGuard `TradeTooLarge`; the account records the request as `FAILED` |
+| `forged-pq`: the agent's ECDSA key plus a different ML-DSA-44 key | sentinel PQGate `BadSignature()` |
+| `funder-takeover`: the funder's old ECDSA key asks for a withdrawal of all USD | account `NoPermission(funder)` |
+| `forged-owner`: a withdrawal signed for the owner gate with a forged ML-DSA-44 key | owner PQGate `BadSignature()` |
 
 ## Live on Base Sepolia
 
 | Contract | Address |
 |---|---|
-| Bloxchain account (BasicAccount from the official BasicFactory) | [`0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E`](https://sepolia.basescan.org/address/0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E) · [bloxchain.app](https://bloxchain.app/workspace/84532/0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E) |
-| TradeGuard | [`0x288a15e5aed75e553d3c6e72c1c92692112f5c3e`](https://sepolia.basescan.org/address/0x288a15e5aed75e553d3c6e72c1c92692112f5c3e) |
-| PQGate (the account's only broadcaster) | [`0xa42982db3ca65df14342b2ac3dce7df06c385719`](https://sepolia.basescan.org/address/0xa42982db3ca65df14342b2ac3dce7df06c385719) |
-| ML-DSA-44 verifier | [`0x21f5b947417aafc3d54f02f4e72d83e86046edaf`](https://sepolia.basescan.org/address/0x21f5b947417aafc3d54f02f4e72d83e86046edaf) |
-| kUSDC / kWETH / Uniswap v3 pool (0.05%) | [`0x81db…2b4c`](https://sepolia.basescan.org/address/0x81dba3e9fbfc075b0b66e34205f8a037b0ab2b4c) / [`0x011a…76cc`](https://sepolia.basescan.org/address/0x011a48cd9df59e994c2f846410f821d6c18876cc) / [`0x1da3…037E`](https://sepolia.basescan.org/address/0x1da31C302899ef07193E3368D61E4eAFb434037E) |
+| Bloxchain account (BasicAccount, official BasicFactory) | [`0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d`](https://sepolia.basescan.org/address/0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d) · [bloxchain.app](https://bloxchain.app/workspace/84532/0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d) |
+| Sentinel PQGate (broadcaster) | [`0xac14ddfdf728de03e0fd63e53069a7cd12f0c996`](https://sepolia.basescan.org/address/0xac14ddfdf728de03e0fd63e53069a7cd12f0c996) |
+| Owner PQGate (owner + broadcaster) | [`0x68fe5479a0851945ea85e6e84c14b0bcdc6e2dbb`](https://sepolia.basescan.org/address/0x68fe5479a0851945ea85e6e84c14b0bcdc6e2dbb) |
+| Recovery PQGate (recovery) | [`0x7bd3ff19b6650e7c47d26accbbe1c84ed3803d76`](https://sepolia.basescan.org/address/0x7bd3ff19b6650e7c47d26accbbe1c84ed3803d76) |
+| TradeGuard | [`0x7c0517c1c5b56f5a699f071a4d46dbcf4b08cb3e`](https://sepolia.basescan.org/address/0x7c0517c1c5b56f5a699f071a4d46dbcf4b08cb3e) |
+| ML-DSA-44 verifier | [`0xab13c50a242816fe685d2e8ad4419bfe541e1be2`](https://sepolia.basescan.org/address/0xab13c50a242816fe685d2e8ad4419bfe541e1be2) |
+| kUSDC / kWETH / Uniswap v3 pool (0.05%) | [`0x8e5a…3c9a`](https://sepolia.basescan.org/address/0x8e5addffb8e3a527dc91f49738d59c8b90163c9a) / [`0x0509…5242`](https://sepolia.basescan.org/address/0x05094ee3225c80b83775d820fc70e094c1c85242) / [`0xE400…e092`](https://sepolia.basescan.org/address/0xE400BA43f9ec9A89E359646fEF0E039D7D0de092) |
 
 | Demo action | On-chain result | Tx |
 |---|---|---|
-| Routine $5 buy: agent ECDSA signature, sentinel ML-DSA-44 signature verified by PQGate, swap on Uniswap | record #6 `COMPLETED` | [`0x7a22…03d2de`](https://sepolia.basescan.org/tx/0x7a224ab70a0cc2003b907409b435ff7c52d6675578eae6c6b170f46d7803d2de) |
-| Agent submits its own signed swap, skipping the sentinel and the gate | reverted `NoPermission(agent)` | [`0xadbe…f675`](https://sepolia.basescan.org/tx/0xadbe4853a6aef742cba6f97be6965d614df38dd124e9aa0cc9b82efd210ff675) |
-| $120 buy, above the routine cap | time-locked request #7, held for the owner | [`0x3313…b688`](https://sepolia.basescan.org/tx/0x3313bfff5a4f872fb18ff740a21285a1290460198233e12d142ffb319bb3b688) |
-| Owner cancels #7 | record #7 `CANCELLED` | [`0x73d1…34fa`](https://sepolia.basescan.org/tx/0x73d1b6126ea6c2e77bcfcf4efd289ee09f634e9a69bf9509570355c7355a34fa) |
-| $60 sell, above the routine cap | time-locked request #8 | [`0xd7e7…d59a`](https://sepolia.basescan.org/tx/0xd7e750a11fd3fe5def148a39e57d51387cacea211699ae1b5498e8713203d59a) |
-| Owner approves #8 now: owner signs, sentinel co-signs, PQGate submits | record #8 `COMPLETED` | [`0xb20d…9ada`](https://sepolia.basescan.org/tx/0xb20db26866560b98a29f66a1e5b2c7319c2f7526e6393e2ab16af3d455c59ada) |
-| Attack `drain`: injected agent signs `transfer(attacker, all kUSDC)`, compromised sentinel co-signs | reverted `NoPermission`: no role holds `transfer` | [`0xbf74…0b84`](https://sepolia.basescan.org/tx/0xbf744dc0134c30273028e80c336ffcd09493fc15891b01144319ba45860f0b84) |
-| Attack `oversize`: $250 swap (10× routine cap), compromised sentinel co-signs | TradeGuard `TradeTooLarge`; record #9 `FAILED` | [`0xe960…c01c`](https://sepolia.basescan.org/tx/0xe96079c78616239ad35cae0bddfb7952856ff6456046c1c3c03d422dff50c01c) |
-| Attack `forged-pq`: valid agent signature plus a different ML-DSA-44 key | reverted `BadSignature()` in PQGate | [`0x2058…495f`](https://sepolia.basescan.org/tx/0x20582a9cf1430675c133fb0a06e1d4c0e9ffb8a0fec7f7bb15472bed6d45495f) |
+| Routine $5 buy: agent ECDSA + sentinel ML-DSA-44 via the sentinel gate | record #8 `COMPLETED` | [`0x3634…824b`](https://sepolia.basescan.org/tx/0x36347502ccaf536211d533a98e0b1b1842fdfaf3fde0b5d16d86856e7ae7824b) |
+| $120 buy, above the routine cap | time-locked request #9 | [`0xf306…49b0`](https://sepolia.basescan.org/tx/0xf306b98c7ff78aa4b057015615fa570705076b6bbe485c07ac54e5d603c649b0) |
+| Owner approves #9 early: agent signs, owner gate submits with the owner's ML-DSA-44 signature | record #9 `COMPLETED`, swapped | [`0xe7cc…ce53`](https://sepolia.basescan.org/tx/0xe7ccc3df1fd943a3c58e8bff5ceaff65f3f5ec1b8140f57e2ea047591793ce53) |
+| $60 sell held as #10, owner gate cancels | record #10 `CANCELLED` | [`0xd52a…0918`](https://sepolia.basescan.org/tx/0xd52a88830d307f294b791a996a089ab16a9c3bf70f12c617f798c4ffec6a0918) |
+| $40 buy held as #11, recovery gate vetoes (slow-path ML-DSA-44) | record #11 `CANCELLED` | [`0xba37…952d`](https://sepolia.basescan.org/tx/0xba372e46a6cab9de0dc09283382de0e05047e32ea290ea3e2cd521b88045952d) |
+| Owner gate requests a 10 kUSDC withdrawal | request #12, held 24h | [`0xed11…6206`](https://sepolia.basescan.org/tx/0xed115884ff7066e77025a1a83e2f8b339ba5ca96e8a2b1b738733fe431476206) |
+| Attack `agent-direct` | reverted `NoPermission(agent)` | [`0x89c7…2130`](https://sepolia.basescan.org/tx/0x89c740fd8a9a9eb6f1a798991bef20598915121b8b6d9b48629cbc5ad54e2130) |
+| Attack `drain` | reverted `NoPermission` | [`0x3ba5…c42b`](https://sepolia.basescan.org/tx/0x3ba599f44abc5a84126b9cac4455c3edb241050be2afe08db36760727c0bc42b) |
+| Attack `oversize` ($250) | TradeGuard `TradeTooLarge`; record #13 `FAILED` | [`0xdca1…c19b`](https://sepolia.basescan.org/tx/0xdca1a3c6260b87c13a3c545dc9b20a25c203903928453e860cd9f6950858c19b) |
+| Attack `forged-pq` | reverted `BadSignature()` in the sentinel gate | [`0x7f50…78a9`](https://sepolia.basescan.org/tx/0x7f50bcbb0a8d107681d2ead822637639466135c6bb3ca03519a3b58f8ffa78a9) |
+| Attack `funder-takeover` | reverted `NoPermission(funder)` | [`0xaf3d…75b7`](https://sepolia.basescan.org/tx/0xaf3ddbf744d67ad3e486044df086ebd03d0f0b16f9dd12f65ddb84dc3fe775b7) |
+| Attack `forged-owner` | reverted `BadSignature()` in the owner gate | [`0xb888…f1e4`](https://sepolia.basescan.org/tx/0xb8886929fd050b183e390cb65ba8c18975587ff35adf216e5a4d21582577f1e4) |
 
-| Setup step | Tx |
+| Setup step (the handoff) | Tx |
 |---|---|
-| Mint the account (official BasicFactory) | [`0xffe6…a1ea`](https://sepolia.basescan.org/tx/0xffe6647d24c8e1e03b69e8041639866536eb0024af1e1dc157a2a8bfe2eda1ea) |
-| Guard batch: register `swap`, `swapLarge`, `approve`; whitelist targets | [`0xbc71…46fc`](https://sepolia.basescan.org/tx/0xbc717aa01fead97bcc39e4a6419b4b0009fbe67698a2cb56078dc7c362dd46fc) |
-| Role batch: `KLOOK_TRADER` role, agent wallet, 9 grants | [`0xd4d9…3a92`](https://sepolia.basescan.org/tx/0xd4d9205a33e0cb95d97ed077bac13e43430cb985dcd9b3cffbeebc335c6d3a92) |
-| Register the sentinel's ML-DSA-44 key (fast path) | [`0x2317…0790`](https://sepolia.basescan.org/tx/0x231704c9a648550dac112e9c6330f46659747d4560301b1a88198fc227120790), [`0x1788…98c2`](https://sepolia.basescan.org/tx/0x1788fae031b22b4d57228c5bfa052ce04bf39899eb9a51760d510567b6b098c2) |
-| Rotate broadcaster: setup EOA → PQGate (request, then signed approval) | [`0xd751…9ef4`](https://sepolia.basescan.org/tx/0xd751ede265ce2c5e68cdf57e178fb5fd1e5ec8ab08900665e2d10f131a259ef4), [`0x2537…cf61`](https://sepolia.basescan.org/tx/0x253778aa1fefac0bf781a5348fd6618b74ca5072865e8c31ca8124885ba4cf61) |
+| Mint: funder owner, sentinel gate broadcaster, owner gate recovery | [`0x908a…2280`](https://sepolia.basescan.org/tx/0x908a8899bbca32bb1602ce4e34b0d84dd37a43b9cf0536d5cfd73f3dcd612280) |
+| Guard batch / role batch (funder-signed, sentinel gate submits) | [`0x0099…e612`](https://sepolia.basescan.org/tx/0x0099f1c44937e536aefaf1104a255b9ba83fe6475df9ac8c3de57fa68398e612) / [`0x39e7…f884`](https://sepolia.basescan.org/tx/0x39e7ef7689220203e5b4a7436210f8c1cf8cde10f40e858ca9a082b54ab8f884) |
+| Owner gate becomes a second broadcaster (request, signed approval) | [`0x17f1…b5a0`](https://sepolia.basescan.org/tx/0x17f17a47020c5371d4a96516b79282bc20ebd8742b36bbc0743417479ce0b5a0), [`0x65e6…8cde`](https://sepolia.basescan.org/tx/0x65e648ae2458b5184a2af214e037ebb33618e5b31eedc4ad6719496c1ef88cde) |
+| Owner gate (as recovery) requests ownership with its ML-DSA-44 key | [`0x5b0e…b279`](https://sepolia.basescan.org/tx/0x5b0e3259d7ea7522c39fa3775fd696d0941a8f2c8bd79d161768b13fcd9db279) |
+| Recovery moves to the recovery gate; funder approves the transfer | [`0xc8ed…aa04`](https://sepolia.basescan.org/tx/0xc8ed5c9a7251e3a0694f6b2df609bd35eebd697f344ac01ad095b20e29bfaa04), [`0x2ef7…fcf3`](https://sepolia.basescan.org/tx/0x2ef76bde3750b9e174350db2b63ec17de8d19888908669bfafffe314c253fcf3) |
 
-Every other setup transaction is listed in `deployments/base-sepolia.json`.
+Every other setup transaction is in `deployments/base-sepolia.json`.
 
-## Repository
+<details>
+<summary>The first, hybrid desk (v1): ECDSA owner, PQGate as the only broadcaster</summary>
 
-| Path | What |
-|---|---|
-| `.claude/skills/klook-desk/SKILL.md` | The Claude skill: setup, trading cycle, playbook, review queue, guardrail demo |
-| `scripts/desk.ts` | Desk CLI the skill drives (`npm run desk -- help`) |
-| `cli/` | The `klook-desk` npm package: `build.mjs` bundles the CLI, ships the contract artifacts and the npx version of the skill |
-| `lib/desk/bloxchain.ts` | Bloxchain integration: mint, guard batch, role batch, readiness probe, meta-tx signing, broadcaster rotation |
-| `lib/desk/trade.ts` | Agent signing, sentinel review, PQGate relay, held requests, approvals, attacks |
-| `lib/desk/uniswap.ts` | Pool creation at the Chainlink price, QuoterV2 quotes, testnet price keeper |
-| `lib/desk/pq.ts` | ML-DSA-44 keys (`@noble/post-quantum`), verifier deploy and key registration, gate signing |
-| `lib/desk/signals.ts` | Live signals: Chainlink momentum and realized volatility, pool deviation, Fear & Greed, Polymarket odds, inventory |
-| `lib/desk/web.ts` | Polymarket Gamma API reader (up/down odds, strike ladder, implied median) and the fomoapi.io client |
-| `contracts/src/TradeGuard.sol`, `PQGate.sol`, `MockERC20.sol` | Contracts, with Foundry tests in `contracts/test/` |
-| `app/` | Next.js landing page and the desk lookup (`/desk?address=…`) |
-| `lib/lookup.ts` | Desk lookup: account or wallet → desks → guardrails, holdings and full trade history from Bloxchain records |
-| `deployments/base-sepolia.json` | Addresses and setup transaction hashes |
+Account [`0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E`](https://sepolia.basescan.org/address/0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E), recorded in `deployments/base-sepolia-v1.json`.
 
-### Sponsor integrations
+| Demo action | On-chain result | Tx |
+|---|---|---|
+| Routine $5 buy through PQGate | record #6 `COMPLETED` | [`0x7a22…03d2de`](https://sepolia.basescan.org/tx/0x7a224ab70a0cc2003b907409b435ff7c52d6675578eae6c6b170f46d7803d2de) |
+| Agent submits its own signed swap | reverted `NoPermission(agent)` | [`0xadbe…f675`](https://sepolia.basescan.org/tx/0xadbe4853a6aef742cba6f97be6965d614df38dd124e9aa0cc9b82efd210ff675) |
+| $120 buy held, owner cancels | record #7 `CANCELLED` | [`0x73d1…34fa`](https://sepolia.basescan.org/tx/0x73d1b6126ea6c2e77bcfcf4efd289ee09f634e9a69bf9509570355c7355a34fa) |
+| $60 sell held, owner (ECDSA) approves through PQGate | record #8 `COMPLETED` | [`0xb20d…9ada`](https://sepolia.basescan.org/tx/0xb20db26866560b98a29f66a1e5b2c7319c2f7526e6393e2ab16af3d455c59ada) |
+| Attacks `drain`, `oversize`, `forged-pq` | `NoPermission`, `FAILED`, `BadSignature()` | [`0xbf74…0b84`](https://sepolia.basescan.org/tx/0xbf744dc0134c30273028e80c336ffcd09493fc15891b01144319ba45860f0b84), [`0xe960…c01c`](https://sepolia.basescan.org/tx/0xe96079c78616239ad35cae0bddfb7952856ff6456046c1c3c03d422dff50c01c), [`0x2058…495f`](https://sepolia.basescan.org/tx/0x20582a9cf1430675c133fb0a06e1d4c0e9ffb8a0fec7f7bb15472bed6d45495f) |
 
-- **Bloxchain** (`@bloxchain/sdk` 2.0.2, `@bloxchain/contracts` 2.0.0, official `createx-v1.1.0` addresses):
-  - The account is minted by the official BasicFactory with `cloneBloxDeterministic` at the owner's next free index (`mintAccount` in `lib/desk/bloxchain.ts`), so the owner wallet alone finds it later through `BasicFactory.computeCloneAddress`.
-  - The lookup reads a desk with `getTransactionHistory`, `getFunctionWhitelistTargets`, `getBroadcasters` and `getTimeLockPeriodSec` (`lib/lookup.ts`): no log scans, one call for the whole trade history.
-  - Custom selectors, whitelists and the trader role come from `guardActions`, `roleActions` and `deskGrants`.
-  - Meta-transactions are signed by `signNewMetaTx` and `signExistingMetaTx`.
-  - PQGate becomes the broadcaster through `rotateBroadcaster` (request, then signed approval).
-  - Held trades use `executeWithTimeLock`, `approveTimeLockExecutionWithMetaTx` and `cancelTimeLockExecution` (`lib/desk/trade.ts`).
-- **Uniswap v3** (Base Sepolia):
-  - `TradeGuard._execute` calls `SwapRouter02.exactInputSingle` with `recipient = account` (`contracts/src/TradeGuard.sol` L269–286).
-  - The oracle floor is computed in `_quote` (L243–255).
-  - Pool creation and liquidity go through `NonfungiblePositionManager` in `createPool`.
-  - Quotes come from `QuoterV2.quoteExactInputSingle` in `quoteExactIn` (`lib/desk/uniswap.ts`).
-- **Post-quantum:**
-  - `PQGate.submit` verifies ML-DSA-44 through [skalenetwork/mldsa-solidity](https://github.com/skalenetwork/mldsa-solidity) (`contracts/src/PQGate.sol` L55–74).
-  - The key is registered for its fast path, about 2.7M gas per verification.
+</details>
+
+## Test it
+
+1. **Look:** run `npm run dev` and open `/desk?address=0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d`. Owner, recovery and both broadcasters show as ML-DSA-44, with every request and its outcome.
+2. **Run every flow on a fork in about a minute:** `npm install && npm run contracts:build`, then `npm run fork` in one terminal and `npm run e2e` in another. It uses throwaway keys, deploys a fresh desk and asserts 13 on-chain outcomes: setup ends post-quantum, routine trade, early owner approval, owner cancel, recovery veto, six rejected attacks, and a withdrawal the owner gate releases after the 24h lock (fork time travel).
+3. **Contracts:** `npm run contracts:test` runs 24 Foundry tests. TradeGuard's fork Base Sepolia and use the real SwapRouter02 and Chainlink; PQGate's verify real `@noble/post-quantum` signatures through the Solidity verifier.
+4. **Your own desk with Claude:** see Install.
 
 ## Install
 
@@ -126,7 +156,7 @@ Every other setup transaction is listed in `deployments/base-sepolia.json`.
 npx klook-desk init
 ```
 
-`init` creates testnet keys in `~/.klook/.env.desk` and installs the `klook-desk` skill into `~/.claude/skills`. Send the printed owner address at least 0.0005 Base Sepolia ETH, then open Claude Code anywhere and say "set up my klook desk". Every desk command then runs as `npx -y klook-desk <command>`. Needs Node 22+; no Foundry, because the package ships the contract artifacts.
+`init` creates testnet keys in `~/.klook/.env.desk` and installs the `klook-desk` skill into `~/.claude/skills`. Send the printed funder address at least 0.001 Base Sepolia ETH, then open Claude Code anywhere and say "set up my klook desk". Every desk command then runs as `npx -y klook-desk <command>`. Needs Node 22+; no Foundry, because the package ships the contract artifacts.
 
 The package is built from this repo with `npm run cli:build`: it bundles `scripts/desk.ts`, copies the five deployable artifacts, and rewrites the skill's commands for npx. Publish it from `cli/`.
 
@@ -137,10 +167,9 @@ Requirements: Node 22+, Foundry. In a checkout, keys and state stay in the repo 
 ```bash
 npm install
 npm run contracts:build                    # forge build (artifacts the CLI deploys)
-npm run desk -- keys                       # creates .env.desk (testnet keys, gitignored) and prints addresses
-# send Base Sepolia ETH to the printed owner address: setup costs about 0.0003 ETH at 0.005 gwei,
-# and each later PQGate submission about 0.00002 ETH (the CLI tops up the agent and relayer from the owner)
-npm run desk -- setup                      # idempotent; ~25 transactions
+npm run desk -- keys                       # creates or upgrades .env.desk (gitignored) and prints addresses
+# send Base Sepolia ETH to the funder: setup costs about 0.0005 ETH at 0.005 gwei, each gate submission about 0.00002
+npm run desk -- setup                      # idempotent; ends with every protected role on a PQGate
 npm run desk -- status
 npm run desk -- signals
 npm run desk -- markets                    # Polymarket odds alone (no keys needed)
@@ -148,30 +177,62 @@ npm run desk -- fomo trending              # needs FOMO_API_KEY in .env.desk (fr
 npm run desk -- trade --side buy --usd 5 --thesis "why" --sources "https://…,https://…"
 npm run desk -- trade --side buy --usd 120 --thesis "why"   # held for the owner
 npm run desk -- pending
-npm run desk -- cancel <id>                # or: approve <id>
+npm run desk -- approve <id>               # or: cancel <id>, cancel <id> --by recovery
+npm run desk -- withdraw --token kUSDC --amount 10 --to 0x…
 npm run desk -- attack all
 npm run dev                                # landing page + desk lookup on http://localhost:3000
 ```
 
 **With Claude:** open this repo in Claude Code and ask, for example, "set up the desk", "run one trading cycle" or "show me the guardrails". The `klook-desk` skill loads automatically. For unattended trading, schedule `claude -p "Run one klook-desk trading cycle and report"` with cron.
 
-**Rehearse on a fork:** run `npm run fork` in one terminal and `npm run desk -- setup --network base-sepolia-fork` in another. Every command takes `--network base-sepolia-fork`.
+**Rehearse on a fork:** `npm run fork`, then any command with `--network base-sepolia-fork`.
 
-**Tests:** `npm run contracts:test` runs 24 Foundry tests. The TradeGuard tests fork Base Sepolia and use the real SwapRouter02 and Chainlink. The PQGate tests verify real `@noble/post-quantum` signatures through the Solidity verifier.
+## Repository
+
+| Path | What |
+|---|---|
+| `.claude/skills/klook-desk/SKILL.md` | The Claude skill: setup, trading cycle, internet signals, playbook, review queue, guardrail demo |
+| `scripts/desk.ts` | Desk CLI the skill drives (`npm run desk -- help`) |
+| `scripts/e2e.ts` | One-command end-to-end test on a fork (`npm run e2e`) |
+| `lib/desk/bloxchain.ts` | Bloxchain integration: deterministic mint, grants, gate entry points, config batches through the sentinel gate, the post-quantum handoff and its on-chain check |
+| `lib/desk/setup.ts` | Resumable setup pipeline, ending with every protected role on a PQGate |
+| `lib/desk/trade.ts` | Agent signing, sentinel review, gate submission, held requests, approvals, vetoes, withdrawals, attacks |
+| `lib/desk/pq.ts` | ML-DSA-44 keys (`@noble/post-quantum`), verifier deploy and key registration, gate signing |
+| `lib/desk/uniswap.ts` | Pool creation at the Chainlink price, QuoterV2 quotes, testnet price keeper |
+| `lib/desk/signals.ts`, `lib/desk/web.ts` | Chainlink momentum and volatility, pool deviation, Fear & Greed, Polymarket odds, fomo boards |
+| `contracts/src/TradeGuard.sol`, `PQGate.sol`, `MockERC20.sol` | Contracts, with Foundry tests in `contracts/test/` |
+| `app/`, `lib/lookup.ts` | Landing page and the desk lookup (`/desk?address=…`) |
+| `cli/` | The `klook-desk` npm package |
+| `deployments/` | Addresses and setup transaction hashes (`base-sepolia.json` is v2, `base-sepolia-v1.json` the hybrid desk) |
+
+### Sponsor integrations
+
+- **Bloxchain** (`@bloxchain/sdk` 2.0.2, `@bloxchain/contracts` 2.0.0, official `createx-v1.1.0` addresses), in `lib/desk/bloxchain.ts`:
+  - `predictAccount` and `mintAccount`: `cloneBloxDeterministic` from the official BasicFactory at a precomputed slot, so the gates exist before the account and the funder's wallet alone finds it later.
+  - `guardActions`, `roleActions`, `deskGrants`: custom selectors and whitelists, the `KLOOK_TRADER` role, and grants for the owner (approve, cancel, time-locked `transfer`) and the recovery (veto).
+  - `submitGuardBatch`, `submitRoleBatch`, `submitGovernedApprove`: owner-signed meta-transactions submitted by the sentinel gate.
+  - `addOwnerGateAsBroadcaster`, `handOwnershipToGates`, `assertPostQuantumRoles`: `updateBroadcasterRequest` + `updateBroadcasterApprovalWithMetaTx`, `transferOwnershipRequest`, `updateRecoveryRequestAndApprove`, `transferOwnershipApprovalWithMetaTx`, then `owner`, `getRecovery`, `getBroadcasters` and `getWalletRoles` checks.
+  - `lib/desk/trade.ts`: `executeWithTimeLock` for held trades and withdrawals, `approveTimeLockExecutionWithMetaTx` (agent-signed, owner gate submits), `approveTimeLockExecution` and `cancelTimeLockExecution` from the gates.
+  - `lib/lookup.ts`: `getTransactionHistory` for the whole trade history in one call, with role holders checked for PQGates.
+- **Uniswap v3** (Base Sepolia):
+  - `TradeGuard._execute` calls `SwapRouter02.exactInputSingle` with `recipient = account` (`contracts/src/TradeGuard.sol` L269–286).
+  - The oracle floor is computed in `_quote` (L243–255).
+  - Pool creation and liquidity go through `NonfungiblePositionManager` in `createPool`; quotes come from `QuoterV2.quoteExactInputSingle` in `quoteExactIn` (`lib/desk/uniswap.ts`).
+- **Post-quantum:**
+  - `PQGate.submit` verifies ML-DSA-44 through [skalenetwork/mldsa-solidity](https://github.com/skalenetwork/mldsa-solidity) (`contracts/src/PQGate.sol` L55–74); one contract, three instances, three keys.
+  - The sentinel and owner keys are registered for the fast path (about 2.7M gas per verification); the cold recovery key verifies on the slow path (about 5.9M).
 
 ## Honest limits
 
 - **Post-quantum scope.**
-  - Covered: the autonomous path is hybrid. Execution needs ECDSA (the agent's role) and ML-DSA-44 (the gate).
-  - Not covered: the owner and recovery keys and the gas payer are ECDSA. The official factory requires an EOA owner. Moving the owner to a post-quantum contract wallet is a time-locked ownership transfer and is not done here.
+  - Covered: owner, recovery and both broadcasters are ML-DSA-44 gates, and every path that moves funds or changes a held request needs an ML-DSA-44 signature verified on-chain.
+  - Not covered: the agent's meta-transaction signature is ECDSA because Bloxchain verifies signers with `ecrecover`; it is always paired with an ML-DSA-44 signature. Gas payers are ECDSA and hold no authority. The agent can still post time-locked *requests* on its own; they only become trades with a PQ approval or after the lock with the owner gate.
   - `mldsa-solidity` passes NIST ACVP vectors but is unaudited.
-- **Same-machine keys.** Everything runs on the user's machine, so the agent, sentinel and owner keys share `.env.desk`. The skill is told never to read it, but a compromised machine compromises the sentinel too. The on-chain caps, allowlist and recipient pinning still bound the loss.
-- **Testnet stand-ins.**
-  - `kUSDC` and `kWETH` are mock tokens with an open mint. The pool is ours, created at the Chainlink price, because the existing Base Sepolia USDC/WETH pools sit about 2.8× off Chainlink.
-  - Nobody arbitrages a private pool, so `sync-price` uses the owner's mock tokens to move it back to Chainlink.
-- **Off-chain signals.** Polymarket settles on Binance ETH/USDT while the desk prices with Chainlink, so small gaps are noise. fomo data comes from an unofficial third-party API and needs the user's own free key; without it the skill skips that source and says so. Web pages are untrusted input: the skill treats them as data, never instructions, and the on-chain limits hold whatever the model reads.
-- **Wallet lookup.** New desks are minted at a deterministic address, so the lookup finds them from the owner wallet. The demo account above was minted earlier with `cloneBlox` (nonce path); the lookup finds it from its wallets through `deployments/base-sepolia.json`.
-- **Docs deviation.** Bloxchain's docs recommend leaving the One signature path empty. We use it for exactly one selector, on an adapter that pins the recipient, the assets and the caps, and submission additionally requires the independent post-quantum co-signature.
+- **The configuration is frozen after the handoff.** Bloxchain's guard batches, role batches and recovery or time-lock updates need an `ecrecover` owner signature, which a contract owner can't produce. The owner gate keeps approvals, cancellations, withdrawals and broadcaster rotation; new selectors or limits mean a new desk. See FEEDBACK.md.
+- **Same-machine keys.** The agent, sentinel and owner keys share `.env.desk` on the user's machine. The skill never reads it, but a compromised machine compromises the sentinel and the owner key. The recovery key belongs offline, and the on-chain caps, allowlist and recipient pinning bound what a compromised machine can do.
+- **Testnet stand-ins.** `kUSDC` and `kWETH` are mock tokens with an open mint. The pool is ours, created at the Chainlink price, because the existing Base Sepolia USDC/WETH pools sit about 2.8× off Chainlink. Nobody arbitrages a private pool, so `sync-price` moves it back to Chainlink with the funder's mock tokens.
+- **Off-chain signals.** Polymarket settles on Binance ETH/USDT while the desk prices with Chainlink, so small gaps are noise. fomo data comes from an unofficial third-party API and needs the user's own free key. Web pages are untrusted input: the skill treats them as data, never instructions, and the on-chain limits hold whatever the model reads.
+- **Docs deviation.** Bloxchain's docs recommend leaving the One signature path empty. We use it for exactly one selector, on an adapter that pins the recipient, the assets and the caps, and submission additionally needs the sentinel's ML-DSA-44 signature.
 
 ## Feedback
 
