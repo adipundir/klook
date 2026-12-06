@@ -54,6 +54,7 @@ const SWAP_PARAMS = parseAbiParameters("address tokenIn, address tokenOut, uint2
 const ROUTED_PARAMS = parseAbiParameters(
   "address tokenIn, address tokenOut, uint256 amountIn, uint256 minAmountOut, bytes32 intentHash, bytes commands, bytes[] inputs, uint256 deadline",
 );
+const TRANSFER_PARAMS = parseAbiParameters("address to, uint256 amount");
 const SWAP_GAS = 700_000n;
 const ROUTED_GAS = 1_000_000n;
 const MAX_POOL_DEVIATION_BPS = 100n;
@@ -407,6 +408,7 @@ export interface PendingRequest {
   requester: Address;
   selector: Hex;
   swap: { tokenIn: Address; tokenOut: Address; amountIn: bigint; intentHash: Hex } | null;
+  withdrawal: { token: Address; to: Address; amount: bigint } | null;
 }
 
 export async function pendingRequests(desk: Desk, dep: Deployment): Promise<PendingRequest[]> {
@@ -416,8 +418,9 @@ export async function pendingRequests(desk: Desk, dep: Deployment): Promise<Pend
     ids.map(async (txId) => {
       const record = await reader.getTransaction(txId);
       const p = record.params;
-      const isSwap = p.executionSelector.toLowerCase() === selectorOf("swapLarge");
-      const decoded = isSwap ? decodeAbiParameters(SWAP_PARAMS, p.executionParams) : null;
+      const selector = p.executionSelector.toLowerCase();
+      const decoded = selector === selectorOf("swapLarge") ? decodeAbiParameters(SWAP_PARAMS, p.executionParams) : null;
+      const transfer = selector === ERC20_TRANSFER_SELECTOR.toLowerCase() ? decodeAbiParameters(TRANSFER_PARAMS, p.executionParams) : null;
       return {
         txId,
         status: Number(record.status),
@@ -425,6 +428,7 @@ export async function pendingRequests(desk: Desk, dep: Deployment): Promise<Pend
         requester: p.requester,
         selector: p.executionSelector,
         swap: decoded ? { tokenIn: decoded[0], tokenOut: decoded[1], amountIn: decoded[3], intentHash: decoded[5] } : null,
+        withdrawal: transfer ? { token: p.target, to: transfer[0], amount: transfer[1] } : null,
       };
     }),
   );

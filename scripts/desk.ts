@@ -35,6 +35,7 @@ import {
   runAttack,
   statusName,
   type Attack,
+  type PendingRequest,
   type Route,
   type Side,
   type SwapArgs,
@@ -66,6 +67,20 @@ function parseArgs(argv: string[]) {
 
 const usd8 = (value: bigint) => `$${Number(formatUnits(value, 8)).toFixed(2)}`;
 const short = (hex: string) => `${hex.slice(0, 10)}…${hex.slice(-6)}`;
+
+/** What a held request runs when released: the trade's side and size, or the withdrawal's amount and recipient. */
+function describePending(dep: Deployment, p: PendingRequest): string {
+  const amount = (token: Address, value: bigint) => {
+    const info = [dep.tokens.usd, dep.tokens.eth].find((t) => t.address.toLowerCase() === token.toLowerCase());
+    return info ? `${formatUnits(value, info.decimals)} ${info.symbol}` : `${value} of ${token}`;
+  };
+  if (p.swap) {
+    const side = p.swap.tokenIn.toLowerCase() === dep.tokens.usd.address.toLowerCase() ? "buy" : "sell";
+    return `${side} ${amount(p.swap.tokenIn, p.swap.amountIn)} (intent ${short(p.swap.intentHash)})`;
+  }
+  if (p.withdrawal) return `withdraw ${amount(p.withdrawal.token, p.withdrawal.amount)} to ${p.withdrawal.to}`;
+  return `selector ${p.selector}`;
+}
 
 /**
  * Route for a routine trade: `--route` when given (api, local or direct); otherwise the Uniswap API when the desk has
@@ -133,7 +148,7 @@ async function printStatus(desk: Desk, dep: Deployment) {
   console.log(`routing      ${routing}`);
   console.log(`pending      ${pending.length === 0 ? "none" : ""}`);
   for (const p of pending) {
-    console.log(`  #${p.txId} ${statusName(p.status)} release ${new Date(Number(p.releaseTime) * 1000).toISOString()} requester ${p.requester}${p.swap ? ` amountIn ${p.swap.amountIn}` : ""}`);
+    console.log(`  #${p.txId} ${statusName(p.status)} ${describePending(dep, p)}, release ${new Date(Number(p.releaseTime) * 1000).toISOString()}, requester ${p.requester}`);
   }
 }
 
@@ -288,10 +303,7 @@ options: --network base-sepolia | base-sepolia-fork`);
       const pending = await pendingRequests(desk, dep);
       if (pending.length === 0) console.log("no pending requests");
       for (const p of pending) {
-        console.log(
-          `#${p.txId} ${statusName(p.status)} requester ${p.requester} selector ${p.selector} release ${new Date(Number(p.releaseTime) * 1000).toISOString()}` +
-            (p.swap ? ` amountIn ${p.swap.amountIn} intent ${short(p.swap.intentHash)}` : ""),
-        );
+        console.log(`#${p.txId} ${statusName(p.status)} ${describePending(dep, p)}, release ${new Date(Number(p.releaseTime) * 1000).toISOString()}, requester ${p.requester}`);
       }
       return;
     }
