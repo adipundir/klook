@@ -3,6 +3,7 @@ import { chainlinkFeedAbi, mockErc20Abi, tradeGuardAbi } from "../abis";
 import type { Deployment } from "../deployments";
 import type { Desk } from "./context";
 import { ethUsd8FromSqrtPrice, poolState } from "./uniswap";
+import { uniswapApiKey, uniswapMarket, type UniswapMarket } from "./uniswap-api";
 import { polymarketEth, type PredictionMarketSignal } from "./web";
 
 interface Round {
@@ -25,6 +26,11 @@ export interface SignalSnapshot {
   sentiment: { fearGreed: number; label: string } | null;
   /** Polymarket crowd odds on ETH (public Gamma API); null when the API is unreachable. */
   predictionMarket: PredictionMarketSignal | null;
+  /**
+   * The real Uniswap market (Base mainnet) for a routine-size trade, from the Uniswap Trading API, and its midpoint
+   * against the oracle. Null without UNISWAP_API_KEY or when the API is unreachable.
+   */
+  uniswap: (UniswapMarket & { vsOraclePct: number }) | null;
   desk: {
     usdBalance: number;
     ethBalance: number;
@@ -106,6 +112,11 @@ export async function readSignals(desk: Desk, deployment: Deployment | null): Pr
   const latest: Round = { roundId, price: Number(answer) / 1e8, updatedAt: Number(updatedAt) };
   const now = Number((await desk.client.getBlock()).timestamp);
   const predictionMarket = polymarketEth(latest.price).catch(() => null);
+  const market = uniswapApiKey()
+    ? uniswapMarket(25, latest.price)
+        .then((m) => ({ ...m, vsOraclePct: pct(latest.price, (m.buyEthUsd + m.sellEthUsd) / 2) }))
+        .catch(() => null)
+    : Promise.resolve(null);
 
   const [r15, r60] = await Promise.all([
     roundAtOrBefore(desk, latest, latest.updatedAt - 15 * 60),
@@ -169,6 +180,7 @@ export async function readSignals(desk: Desk, deployment: Deployment | null): Pr
     pool,
     sentiment: await fearGreed(),
     predictionMarket: await predictionMarket,
+    uniswap: await market,
     desk: deskState,
   };
 }

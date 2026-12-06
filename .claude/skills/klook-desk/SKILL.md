@@ -62,6 +62,7 @@ How to use what you find:
 | `oracle.change1hPct`, `oracle.change15mPct` | Momentum. Both above +0.5%: lean buy. Both below -0.5%: lean sell. Mixed: no momentum view. |
 | `oracle.realizedVol1hPct` | Risk. Under 1%: size $10. 1-3%: size $5. Over 3%: no trade. |
 | `predictionMarket.ladder.pAboveSpot`, `predictionMarket.upDown1h.pUp` | Crowd view. At or above 0.60 confirms a buy lean; at or below 0.40 confirms a sell lean; in between is neutral. Never trade on odds alone. |
+| `uniswap.vsOraclePct`, `uniswap.spreadPct` | The real Uniswap market (Base mainnet, via the Uniswap Trading API) against the oracle. Above +0.5%: the market is ahead of the oracle, which confirms a buy lean; below -0.5% confirms a sell lean. A spread over 0.5% means thin liquidity: halve the size. Null without `UNISWAP_API_KEY`. |
 | `sentiment.fearGreed` | Contrarian only at extremes. Under 20 and exposure under 60%: small buy. Over 80 and exposure over 40%: small sell. |
 | fomo boards | Risk appetite only. Never a reason to trade by itself. |
 | News (web) | Veto only, as above. |

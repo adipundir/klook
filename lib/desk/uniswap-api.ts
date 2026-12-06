@@ -138,3 +138,64 @@ export async function uniswapRoute(opts: {
   const [commands, inputs, deadline] = decoded.args;
   return { requestId, to, commands, inputs, deadline, quotedOut, label: describeRoute(field(quote, "route")) };
 }
+
+/** Base mainnet WETH and USDC: the real market the testnet desk's mock pair stands in for. */
+const BASE_WETH = "0x4200000000000000000000000000000000000006";
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const QUOTE_SWAPPER = "0x000000000000000000000000000000000000dEaD";
+
+export interface UniswapMarket {
+  /** Base mainnet: the testnet pools have no real price, so the agent reads the real market here. */
+  chainId: 8453;
+  sizeUsd: number;
+  /** USD per ETH when buying ETH with `sizeUsd` of USDC, after the route's fees and price impact. */
+  buyEthUsd: number;
+  /** USD per ETH when selling `sizeUsd` worth of ETH. */
+  sellEthUsd: number;
+  spreadPct: number;
+  /** Network fee of the buy route in USD, as the API estimates it. */
+  gasUsd: number | null;
+  route: string;
+}
+
+/**
+ * What a trade of `sizeUsd` would execute at on the real Uniswap market (Base mainnet), both ways. A read only: the
+ * agent uses it as a price check against the oracle; the desk itself trades on Base Sepolia.
+ */
+export async function uniswapMarket(sizeUsd: number, oracleEthUsd: number): Promise<UniswapMarket> {
+  const key = uniswapApiKey();
+  if (!key) throw new UniswapApiError(missingKeyMessage());
+  const quote = (tokenIn: string, tokenOut: string, amount: bigint) =>
+    post(
+      "/quote",
+      {
+        type: "EXACT_INPUT",
+        amount: amount.toString(),
+        tokenInChainId: 8453,
+        tokenOutChainId: 8453,
+        tokenIn,
+        tokenOut,
+        swapper: QUOTE_SWAPPER,
+        routingPreference: "BEST_PRICE",
+        protocols: ["V2", "V3", "V4"],
+      },
+      key,
+    ).then((json) => field(json, "quote"));
+  const usdIn = BigInt(Math.round(sizeUsd * 1e6));
+  const ethIn = BigInt(Math.round((sizeUsd / oracleEthUsd) * 1e18));
+  const [buy, sell] = await Promise.all([quote(BASE_USDC, BASE_WETH, usdIn), quote(BASE_WETH, BASE_USDC, ethIn)]);
+  const ethOut = Number(BigInt(text(field(buy, "output"), "amount", "buy quote"))) / 1e18;
+  const usdOut = Number(BigInt(text(field(sell, "output"), "amount", "sell quote"))) / 1e6;
+  const buyEthUsd = sizeUsd / ethOut;
+  const sellEthUsd = usdOut / (Number(ethIn) / 1e18);
+  const gas = Number(field(buy, "gasFeeUSD"));
+  return {
+    chainId: 8453,
+    sizeUsd,
+    buyEthUsd: Number(buyEthUsd.toFixed(2)),
+    sellEthUsd: Number(sellEthUsd.toFixed(2)),
+    spreadPct: Number((((buyEthUsd - sellEthUsd) / sellEthUsd) * 100).toFixed(3)),
+    gasUsd: Number.isFinite(gas) ? Number(gas.toFixed(4)) : null,
+    route: describeRoute(field(buy, "route")),
+  };
+}
