@@ -21,14 +21,18 @@ import { Chip, ExtLink, buttonPrimary, buttonSecondary, container, h2Class, type
 const tx = (hash: string) => `https://sepolia.basescan.org/tx/${hash}`;
 
 const proof: { label: string; tone: Tone; ok: boolean; hash: string }[] = [
-  { label: "$5 trade", tone: "good", ok: true, hash: "0x7a224ab70a0cc2003b907409b435ff7c52d6675578eae6c6b170f46d7803d2de" },
-  { label: "$120 held", tone: "warn", ok: true, hash: "0x3313bfff5a4f872fb18ff740a21285a1290460198233e12d142ffb319bb3b688" },
-  { label: "Owner cancels", tone: "muted", ok: true, hash: "0x73d1b6126ea6c2e77bcfcf4efd289ee09f634e9a69bf9509570355c7355a34fa" },
-  { label: "Owner approves $60", tone: "good", ok: true, hash: "0xb20db26866560b98a29f66a1e5b2c7319c2f7526e6393e2ab16af3d455c59ada" },
-  { label: "Agent skips the gate", tone: "bad", ok: false, hash: "0xadbe4853a6aef742cba6f97be6965d614df38dd124e9aa0cc9b82efd210ff675" },
-  { label: "Drain attempt", tone: "bad", ok: false, hash: "0xbf744dc0134c30273028e80c336ffcd09493fc15891b01144319ba45860f0b84" },
-  { label: "10× oversize", tone: "bad", ok: false, hash: "0xe96079c78616239ad35cae0bddfb7952856ff6456046c1c3c03d422dff50c01c" },
-  { label: "Forged PQ signature", tone: "bad", ok: false, hash: "0x20582a9cf1430675c133fb0a06e1d4c0e9ffb8a0fec7f7bb15472bed6d45495f" },
+  { label: "$5 trade", tone: "good", ok: true, hash: "0x36347502ccaf536211d533a98e0b1b1842fdfaf3fde0b5d16d86856e7ae7824b" },
+  { label: "Owner approves $120 early", tone: "good", ok: true, hash: "0xe7ccc3df1fd943a3c58e8bff5ceaff65f3f5ec1b8140f57e2ea047591793ce53" },
+  { label: "Owner cancels $60", tone: "muted", ok: true, hash: "0xd52a88830d307f294b791a996a089ab16a9c3bf70f12c617f798c4ffec6a0918" },
+  { label: "Recovery vetoes $40", tone: "muted", ok: true, hash: "0xba372e46a6cab9de0dc09283382de0e05047e32ea290ea3e2cd521b88045952d" },
+  { label: "Withdrawal held 24h", tone: "warn", ok: true, hash: "0xed115884ff7066e77025a1a83e2f8b339ba5ca96e8a2b1b738733fe431476206" },
+  { label: "Ownership handed to a PQ key", tone: "pq", ok: true, hash: "0x2ef76bde3750b9e174350db2b63ec17de8d19888908669bfafffe314c253fcf3" },
+  { label: "Agent skips the gate", tone: "bad", ok: false, hash: "0x89c740fd8a9a9eb6f1a798991bef20598915121b8b6d9b48629cbc5ad54e2130" },
+  { label: "Drain attempt", tone: "bad", ok: false, hash: "0x3ba599f44abc5a84126b9cac4455c3edb241050be2afe08db36760727c0bc42b" },
+  { label: "10× oversize", tone: "bad", ok: false, hash: "0xdca1a3c6260b87c13a3c545dc9b20a25c203903928453e860cd9f6950858c19b" },
+  { label: "Forged sentinel key", tone: "bad", ok: false, hash: "0x7f50bcbb0a8d107681d2ead822637639466135c6bb3ca03519a3b58f8ffa78a9" },
+  { label: "Old setup key", tone: "bad", ok: false, hash: "0xaf3ddbf744d67ad3e486044df086ebd03d0f0b16f9dd12f65ddb84dc3fe775b7" },
+  { label: "Forged owner key", tone: "bad", ok: false, hash: "0xb8886929fd050b183e390cb65ba8c18975587ff35adf216e5a4d21582577f1e4" },
 ];
 
 const reads = [
@@ -44,10 +48,11 @@ const acts = [
 ] as const;
 
 const demoTrades: { id: number; label: string; status: string; tone: Tone }[] = [
-  { id: 9, label: "Buy $250", status: "Refused", tone: "bad" },
-  { id: 8, label: "Sell $60", status: "Approved", tone: "good" },
-  { id: 7, label: "Buy $120", status: "Cancelled", tone: "muted" },
-  { id: 6, label: "Buy $5", status: "Done", tone: "good" },
+  { id: 13, label: "Buy $250", status: "Refused", tone: "bad" },
+  { id: 12, label: "Withdraw $10", status: "Held", tone: "warn" },
+  { id: 11, label: "Buy $40", status: "Cancelled", tone: "muted" },
+  { id: 9, label: "Buy $120", status: "Approved", tone: "good" },
+  { id: 8, label: "Buy $5", status: "Done", tone: "good" },
 ];
 
 export default function Home() {
@@ -148,7 +153,7 @@ function Features() {
           </div>
         </Feature>
 
-        <Feature title="Reviewable" text="Big trades wait for you.">
+        <Feature title="Reviewable" text="Big trades and withdrawals wait 24h.">
           <ol className="w-full rounded-2xl bg-white px-4 py-2 shadow-[0_1px_3px_rgba(0,0,0,0.06)]">
             {[
               { label: "Requested", icon: <CheckIcon className="size-3.5" />, tint: "bg-sky" },
@@ -163,17 +168,18 @@ function Features() {
           </ol>
         </Feature>
 
-        <Feature title="Post-quantum" text="Every trade also carries a quantum‑safe signature.">
-          <div className="flex items-center gap-2 rounded-2xl bg-white p-2 shadow-[0_1px_3px_rgba(0,0,0,0.06)]">
-            <span className="flex items-center gap-1.5 rounded-xl px-3 py-2 text-[15px] font-semibold text-mute">
-              <CheckIcon className="size-4" />
-              ECDSA
-            </span>
-            <span className="flex items-center gap-1.5 rounded-xl bg-[#f0eaff] px-3 py-2 text-[15px] font-semibold text-plum">
-              <CheckIcon className="size-4" />
-              ML-DSA-44
-            </span>
-          </div>
+        <Feature title="Post-quantum" text="Every key that governs your funds is ML-DSA-44.">
+          <ul className="w-full rounded-2xl bg-white px-4 py-2 shadow-[0_1px_3px_rgba(0,0,0,0.06)]">
+            {["Owner", "Recovery", "Sentinel"].map((role, i) => (
+              <li key={role} className={`flex items-center justify-between py-2 ${i ? "border-t border-line" : ""}`}>
+                <span className="text-[15px] font-medium text-ink">{role}</span>
+                <span className="flex items-center gap-1 rounded-full bg-[#f0eaff] px-2.5 py-1 text-[13px] font-semibold text-plum">
+                  <CheckIcon className="size-3.5" />
+                  ML-DSA-44
+                </span>
+              </li>
+            ))}
+          </ul>
         </Feature>
 
         <Feature title="Accountable" text="Its reasoning is hashed into every trade.">

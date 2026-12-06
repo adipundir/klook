@@ -1,0 +1,12 @@
+# Never upload desk secrets or local state.
+.env*
+.desk/
+# Build output and dependencies are rebuilt on Vercel.
+.next/
+node_modules/
+.vercel/
+# The site needs neither the Foundry project nor the npm package.
+contracts/
+cli/
+*.tgz
+deployments/*-fork*.json

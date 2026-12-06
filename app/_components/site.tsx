@@ -3,7 +3,7 @@ import { Logo, SearchIcon } from "./art";
 import { ExtLink, container, pillSmall } from "./ui";
 
 export const REPO_URL = process.env.NEXT_PUBLIC_REPO_URL ?? "https://github.com/adipundir/klook";
-export const DEMO_ACCOUNT = "0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E";
+export const DEMO_ACCOUNT = "0x9Dc89BCA4e3Ab15cfb175fBB02362E6d10dEaf7d";
 
 export function SiteHeader() {
   return (

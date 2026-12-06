@@ -1,0 +1,65 @@
+{
+  "network": "base-sepolia",
+  "chainId": 84532,
+  "deployedAt": "2026-12-06T01:21:08.166Z",
+  "account": "0x8496a139aA0Ad2e7d7A3D2b8318fa16582a5e73E",
+  "tradeGuard": "0x288a15e5aed75e553d3c6e72c1c92692112f5c3e",
+  "pqGate": "0xa42982db3ca65df14342b2ac3dce7df06c385719",
+  "mldsa": {
+    "verifier": "0x21f5b947417aafc3d54f02f4e72d83e86046edaf",
+    "keyFactory": "0x40b404084d3a57d6629bbec3cdbaf59f19905977",
+    "publicKeyHash": "0xe50ef4edb21f7ce0a3beb001035c094cc87f7a6d2967e9fa4ed2045c86cc7478"
+  },
+  "tokens": {
+    "usd": {
+      "symbol": "kUSDC",
+      "address": "0x81dba3e9fbfc075b0b66e34205f8a037b0ab2b4c",
+      "decimals": 6,
+      "feed": null
+    },
+    "eth": {
+      "symbol": "kWETH",
+      "address": "0x011a48cd9df59e994c2f846410f821d6c18876cc",
+      "decimals": 18,
+      "feed": "0x4aDC67696bA383F43DD60A9e78F2C97Fbbfc7cb1"
+    }
+  },
+  "pool": {
+    "address": "0x1da31C302899ef07193E3368D61E4eAFb434037E",
+    "fee": 500
+  },
+  "actors": {
+    "owner": "0x4BC0d5B298C8C3bee5754De4EC0a4E298C6b1B89",
+    "agent": "0x5C494596dD0dAbBACc8b477BeE1cD5bb59D201a3",
+    "recovery": "0x123b6227e0CB09E99601862Be2d2Ab991476e1c1",
+    "setupBroadcaster": "0xB7ca2Ff2bF64F1B6d17281fAA47D788Eb75DEEEa",
+    "sentinelRelayer": "0x60527F09Fb92D70ea63B09e36eCd1c26A5981F8C"
+  },
+  "traderRole": {
+    "name": "KLOOK_TRADER",
+    "hash": "0x72c4e12f9344c729e7c913b4ad76dd74dcdb5884203bb78103d4543bd8904937"
+  },
+  "txs": {
+    "deployUsd": "0xd2b89063459de6abc6df06b59ef0067afdafc93555a035dae694e1c94a19f586",
+    "deployEth": "0x0e92db57de7ea8626ccc11bf9c0148d575774bce2c88457abb69c03ede71f62c",
+    "createPool": "0xf5f1bfea38451b0b6b662554f438b36b95da1091a96b9ebc3ad55158d4befd29",
+    "mintEthForPool": "0xf5d885e9d08ccfe1013223cccd0779fb1bd1a1f79f169871d94d70875077a1cb",
+    "mintUsdForPool": "0x637b929b22a6be0612aa1a9605c8c657d46a724dd480fe3fb48c5eb3dba20738",
+    "addLiquidity": "0x63a00a72cc353bf0ade60792a1243e491a7e2a9c852fd3740118dc6658545dde",
+    "mintAccount": "0xffe6647d24c8e1e03b69e8041639866536eb0024af1e1dc157a2a8bfe2eda1ea",
+    "deployTradeGuard": "0xe27ffb29b27b9d13cc0ac753ede6d172ad7f366f5cf0675927bb873ea8624f9b",
+    "guardBatch": "0xbc717aa01fead97bcc39e4a6419b4b0009fbe67698a2cb56078dc7c362dd46fc",
+    "roleBatch": "0xd4d9205a33e0cb95d97ed077bac13e43430cb985dcd9b3cffbeebc335c6d3a92",
+    "approveUsd": "0x051d6adb380c3959514e5cc4ce76dbc19efc740bb258e760bffb13820e6ee349",
+    "approveEth": "0x1feba2642c1331d09a73fc996d05a86ef02954aa624c26eaddc3df73a137804c",
+    "fundUsd": "0x82a1bfe24c14421abe9781b53e2b890bc1c391d39c9bcc4143431fe86192cc95",
+    "fundEth": "0xfb836ac32c933b98031b2f010b98ffa88442280d13452ca671597c19843018fa",
+    "mldsaFactory": "0x10c91cf3493a063b7b184ac71e640be748b2489e447d0a5cbc486482c8c81e19",
+    "mldsaVerifier": "0xabe9c88c3ae3ed5733b5b104dc99451ec627a85b427cae6144e4c2d8623ecdd0",
+    "mldsaRegisterA": "0x231704c9a648550dac112e9c6330f46659747d4560301b1a88198fc227120790",
+    "mldsaRegisterT": "0x1788fae031b22b4d57228c5bfa052ce04bf39899eb9a51760d510567b6b098c2",
+    "deployPqGate": "0xda8ef3e86cbad74b8c4d4b40483d31359118099c5fe89a50acf368f94ceb0d81",
+    "broadcasterRequest": "0xd751ede265ce2c5e68cdf57e178fb5fd1e5ec8ab08900665e2d10f131a259ef4",
+    "broadcasterApproval": "0x253778aa1fefac0bf781a5348fd6618b74ca5072865e8c31ca8124885ba4cf61"
+  }
+}
