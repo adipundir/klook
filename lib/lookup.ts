@@ -1,0 +1,257 @@
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  BasicFactory,
+  GuardController,
+  SecureOwnable,
+  getOfficialBasicMint,
+  resolveOfficialNetwork,
+  txStatusName,
+} from "@bloxchain/sdk";
+import official from "@bloxchain/contracts/official-deployed-addresses.json" with { type: "json" };
+import { decodeAbiParameters, erc20Abi, getAddress, isAddress, parseAbiParameters, type Address, type Hex } from "viem";
+import { pqGateAbi, tradeGuardAbi } from "./abis";
+import { createClients } from "./chain";
+import { resolveNetwork, type Deployment, type NetworkConfig } from "./deployments";
+import { selectorOf } from "./desk/bloxchain";
+
+/** How many deterministic mint indexes per wallet are probed (setup mints at the wallet's next free index). */
+const DISCOVERY_INDEXES = 16n;
+const SWAP_PARAMS = parseAbiParameters("address, address, uint24, uint256, uint256, bytes32");
+
+export interface TokenHolding {
+  address: Address;
+  symbol: string;
+  decimals: number;
+  balance: bigint;
+  /** TradeGuard's oracle price (8 decimals); null when the oracle is stale or unreadable. */
+  priceUsd8: bigint | null;
+  /** True for the asset TradeGuard prices at a fixed $1. */
+  stable: boolean;
+}
+
+export interface TradeRecord {
+  txId: bigint;
+  /** `routine`: agent signed alone within the routine cap. `large`: time-locked, owner-reviewed. */
+  kind: "routine" | "large";
+  side: "buy" | "sell";
+  /** Bloxchain record status: PENDING, COMPLETED, FAILED, CANCELLED, … */
+  status: string;
+  requester: Address;
+  tokenIn: { symbol: string; amount: bigint; decimals: number };
+  /** Minimum the agent asked for; TradeGuard raises it to its Chainlink floor at execution. */
+  tokenOut: { symbol: string; minAmount: bigint; decimals: number };
+  intentHash: Hex;
+  /** Unix seconds the request was created (release time minus the account's time lock). */
+  requestedAt: bigint;
+  /** Unix seconds a held request becomes approvable on the delayed path. */
+  releaseTime: bigint;
+}
+
+export interface DeskView {
+  account: Address;
+  owner: Address;
+  /** Null when the account is a Bloxchain account but not a klook desk (no TradeGuard whitelisted). */
+  tradeGuard: Address | null;
+  broadcasters: { address: Address; pqGate: boolean; pqSubmissions: bigint | null }[];
+  timeLockSec: bigint;
+  limits: {
+    routineCapUsd8: bigint;
+    largeCapUsd8: bigint;
+    dailyCapUsd8: bigint;
+    remainingTodayUsd8: bigint;
+    maxSlippageBps: number;
+  } | null;
+  holdings: TokenHolding[];
+  /** Newest first. Every swap the agent requested, including held, cancelled and failed ones. */
+  trades: TradeRecord[];
+  /** Per-section read errors; the rest of the view is still valid. */
+  errors: string[];
+}
+
+export type LookupResult =
+  | { ok: true; network: NetworkConfig; input: Address; inputKind: "account" | "wallet"; desks: DeskView[] }
+  | { ok: false; network: NetworkConfig; error: string };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
+}
+
+/** Desks this server already knows (deployments/*.json), keyed by every actor address that should find them. */
+async function knownDesks(network: NetworkConfig): Promise<Map<string, Address>> {
+  const byActor = new Map<string, Address>();
+  const dir = path.join(process.cwd(), "deployments");
+  let files: string[] = [];
+  try {
+    files = (await readdir(dir)).filter((f) => f.endsWith(".json"));
+  } catch {
+    return byActor;
+  }
+  for (const file of files) {
+    try {
+      const dep = JSON.parse(await readFile(path.join(dir, file), "utf8")) as Deployment;
+      if (dep.chainId !== network.chainId || dep.network !== network.name) continue;
+      for (const actor of [dep.actors.owner, dep.actors.agent, dep.account]) byActor.set(actor.toLowerCase(), dep.account);
+    } catch {
+      // A malformed file is skipped; it only feeds discovery.
+    }
+  }
+  return byActor;
+}
+
+/** Accounts a wallet owns: deterministic mints (index 0..15, salt 0) plus desks this server deployed. */
+async function accountsOfWallet(network: NetworkConfig, wallet: Address): Promise<Address[]> {
+  const { publicClient } = createClients(network, wallet);
+  const mint = getOfficialBasicMint(
+    resolveOfficialNetwork(official as Parameters<typeof resolveOfficialNetwork>[0], network.chainId),
+  );
+  const candidates = Array.from({ length: Number(DISCOVERY_INDEXES) }, (_, i) =>
+    BasicFactory.computeCloneAddress(mint.factory, mint.implementation, {
+      deployer: wallet,
+      initialOwner: wallet,
+      index: BigInt(i),
+    }),
+  );
+  const codes = await Promise.all(candidates.map((address) => publicClient.getCode({ address })));
+  const found = candidates.filter((_, i) => (codes[i] ?? "0x") !== "0x");
+  const known = (await knownDesks(network)).get(wallet.toLowerCase());
+  if (known && !found.some((a) => a.toLowerCase() === known.toLowerCase())) found.push(known);
+  return found;
+}
+
+async function readDesk(network: NetworkConfig, account: Address): Promise<DeskView> {
+  const errors: string[] = [];
+  const bare = createClients(network, account);
+  const owner = await new SecureOwnable(bare.publicClient, undefined, account, bare.chain).owner();
+  // Registry views are permissioned: read as the owner.
+  const { publicClient, readerClient, chain } = createClients(network, owner);
+  const gc = new GuardController(publicClient, readerClient, account, chain, owner);
+
+  const [broadcasterAddresses, timeLockSec, history] = await Promise.all([
+    gc.getBroadcasters(),
+    gc.getTimeLockPeriodSec(),
+    gc.getTransactionHistory(1n, 2n ** 64n, owner).catch((error: unknown) => {
+      errors.push(`history: ${errorMessage(error)}`);
+      return [];
+    }),
+  ]);
+
+  let tradeGuard: Address | null = null;
+  try {
+    tradeGuard = (await gc.getFunctionWhitelistTargets(selectorOf("swap"), owner))[0] ?? null;
+  } catch {
+    tradeGuard = null; // swap selector not registered: a Bloxchain account, not a klook desk
+  }
+
+  const broadcasters = await Promise.all(
+    broadcasterAddresses.map(async (address) => {
+      try {
+        await publicClient.readContract({ address, abi: pqGateAbi, functionName: "publicKeyHash" });
+        const nonce = await publicClient.readContract({ address, abi: pqGateAbi, functionName: "nonce" });
+        return { address, pqGate: true, pqSubmissions: nonce };
+      } catch {
+        return { address, pqGate: false, pqSubmissions: null };
+      }
+    }),
+  );
+
+  let limits: DeskView["limits"] = null;
+  const holdings: TokenHolding[] = [];
+  if (tradeGuard) {
+    const guard = tradeGuard;
+    try {
+      const [l, remaining, assets] = await Promise.all([
+        publicClient.readContract({ address: guard, abi: tradeGuardAbi, functionName: "limits" }),
+        publicClient.readContract({ address: guard, abi: tradeGuardAbi, functionName: "remainingDailyUsd" }),
+        publicClient.readContract({ address: guard, abi: tradeGuardAbi, functionName: "allowedAssets" }),
+      ]);
+      limits = {
+        routineCapUsd8: l[0],
+        largeCapUsd8: l[1],
+        dailyCapUsd8: l[2],
+        remainingTodayUsd8: remaining,
+        maxSlippageBps: l[3],
+      };
+      for (const token of assets) {
+        const [symbol, decimals, balance, asset] = await Promise.all([
+          publicClient.readContract({ address: token, abi: erc20Abi, functionName: "symbol" }),
+          publicClient.readContract({ address: token, abi: erc20Abi, functionName: "decimals" }),
+          publicClient.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [account] }),
+          publicClient.readContract({ address: guard, abi: tradeGuardAbi, functionName: "assets", args: [token] }),
+        ]);
+        const price = await publicClient
+          .readContract({ address: guard, abi: tradeGuardAbi, functionName: "priceUsd", args: [token] })
+          .then(([price8]) => price8)
+          .catch(() => null);
+        holdings.push({ address: token, symbol, decimals, balance, priceUsd8: price, stable: asset[1] === "0x0000000000000000000000000000000000000000" });
+      }
+    } catch (error) {
+      errors.push(`policy: ${errorMessage(error)}`);
+    }
+  }
+
+  const byToken = new Map(holdings.map((h) => [h.address.toLowerCase(), h]));
+  const swap = selectorOf("swap");
+  const swapLarge = selectorOf("swapLarge");
+  const trades: TradeRecord[] = [];
+  for (const record of history) {
+    const selector = record.params.executionSelector.toLowerCase();
+    if (selector !== swap && selector !== swapLarge) continue;
+    const [tokenIn, tokenOut, , amountIn, minOut, intentHash] = decodeAbiParameters(SWAP_PARAMS, record.params.executionParams);
+    const tin = byToken.get(tokenIn.toLowerCase());
+    const tout = byToken.get(tokenOut.toLowerCase());
+    trades.push({
+      txId: record.txId,
+      kind: selector === swap ? "routine" : "large",
+      side: tin?.stable ? "buy" : "sell",
+      status: txStatusName(Number(record.status)),
+      requester: record.params.requester,
+      tokenIn: { symbol: tin?.symbol ?? tokenIn, amount: amountIn, decimals: tin?.decimals ?? 18 },
+      tokenOut: { symbol: tout?.symbol ?? tokenOut, minAmount: minOut, decimals: tout?.decimals ?? 18 },
+      intentHash,
+      requestedAt: record.releaseTime - timeLockSec,
+      releaseTime: record.releaseTime,
+    });
+  }
+  trades.sort((a, b) => (a.txId > b.txId ? -1 : 1));
+
+  return { account, owner, tradeGuard, broadcasters, timeLockSec, limits, holdings, trades, errors };
+}
+
+/**
+ * Resolves a desk account address or the wallet that owns (or trades for) one, and reads each desk's
+ * guardrails, holdings and full trade history from Bloxchain's on-chain records. No log scans.
+ */
+export async function lookupDesks(rawAddress: string): Promise<LookupResult> {
+  const network = resolveNetwork();
+  if (!isAddress(rawAddress, { strict: false })) {
+    return { ok: false, network, error: "That is not an Ethereum address." };
+  }
+  const input = getAddress(rawAddress);
+  try {
+    const { publicClient } = createClients(network, input);
+    const code = await publicClient.getCode({ address: input });
+    const isContract = (code ?? "0x") !== "0x";
+    let accounts: Address[] = [];
+    let inputKind: "account" | "wallet" = "wallet";
+    if (isContract) {
+      inputKind = "account";
+      accounts = [input];
+    } else {
+      accounts = await accountsOfWallet(network, input);
+    }
+    const desks: DeskView[] = [];
+    for (const account of accounts) {
+      try {
+        desks.push(await readDesk(network, account));
+      } catch (error) {
+        if (inputKind === "account") {
+          return { ok: false, network, error: `${input} is a contract but not a Bloxchain account (${errorMessage(error)}).` };
+        }
+      }
+    }
+    return { ok: true, network, input, inputKind, desks };
+  } catch (error) {
+    return { ok: false, network, error: errorMessage(error) };
+  }
+}

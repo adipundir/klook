@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-inter-tight), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
+@theme {
+  --color-ink: #2f2f2e;
+  --color-body: #474645;
+  --color-mute: #8a8784;
+  --color-line: #eeece8;
+  --color-cream: #fbfaf9;
+  --color-sand: #f4f2ed;
+  --color-coal: #171717;
+  --color-sky: #3784f4;
+  --color-leaf: #16a865;
+  --color-tomato: #f2482a;
+  --color-sun: #ffbf2f;
+  --color-plum: #8b5cf6;
+  --color-clay: #d97757;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: #fff;
+  color: var(--color-body);
+  font-family: var(--font-sans);
+}
+
+@keyframes bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+.bob {
+  transform-box: fill-box;
+  animation: bob 6s ease-in-out infinite;
+}
+
+.bob-late {
+  transform-box: fill-box;
+  animation: bob 7s ease-in-out 1.2s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .bob,
+  .bob-late {
+    animation: none;
+  }
+}
