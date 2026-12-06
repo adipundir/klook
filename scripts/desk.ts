@@ -16,7 +16,7 @@ import { TRADER_ROLE, guardReader } from "../lib/desk/bloxchain";
 import { createDesk, explorerAddress, findDeployment, readDeployment, type Desk } from "../lib/desk/context";
 import { ensureKeys, envFile } from "../lib/desk/env";
 import { deskCommand, deskPath } from "../lib/desk/home";
-import { setup } from "../lib/desk/setup";
+import { setup, startNewDesk } from "../lib/desk/setup";
 import { readSignals } from "../lib/desk/signals";
 import {
   ATTACKS,
@@ -144,8 +144,10 @@ async function main() {
   if (command === "help") {
     console.log(`commands:
   keys                          create or upgrade .env.desk (testnet keys); print actor addresses and balances
-  setup                         deploy + provision everything (idempotent, resumable); ends with every
-                                protected role on a PQGate (ML-DSA-44) and the funder holding none
+  setup [--new]                 deploy + provision everything (idempotent, resumable); ends with every
+                                protected role on a PQGate (ML-DSA-44) and the funder holding none.
+                                --new archives the current desk and builds another, reusing its tokens,
+                                pool and verifier (a desk's configuration is frozen after the handoff)
   status                        account, roles, policy, holdings, pending reviews, PQ gates
   signals                       live signal snapshot (JSON) for the agent's decision, incl. Polymarket odds
   markets                       Polymarket ETH odds: current-hour up/down and the strike ladder vs Chainlink spot
@@ -205,7 +207,9 @@ options: --network base-sepolia | base-sepolia-fork`);
   const desk = createDesk();
 
   if (command === "setup") {
-    const dep = await setup(desk, (line) => console.log(line));
+    const log = (line: string) => console.log(line);
+    if (flags.new !== undefined) startNewDesk(desk, log);
+    const dep = await setup(desk, log);
     console.log("");
     await printStatus(desk, dep);
     return;

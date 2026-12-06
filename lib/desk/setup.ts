@@ -19,7 +19,7 @@ import {
   submitGuardBatch,
   submitRoleBatch,
 } from "./bloxchain";
-import { loadState, saveState, writeDeployment, type Desk, type SetupState } from "./context";
+import { archiveDesk, loadState, saveState, writeDeployment, type Desk, type SetupState } from "./context";
 import { operationOf, selectorOf } from "./functions";
 import { deployGate, deployMldsaVerifier, gateKey, registerMldsaKey } from "./pq";
 import { POOL_FEE, createPool, mintTokens } from "./uniswap";
@@ -77,6 +77,48 @@ async function governedApprove(desk: Desk, account: Address, gates: PqGates, tok
   });
   if (allowance !== amount) throw new Error(`approve ${token.symbol}: allowance is ${allowance}, expected ${amount}`);
   return hash;
+}
+
+/** Steps whose results any desk on the network can share: the tokens and pool, the verifier and the registered keys. */
+const SHARED_STEPS = [
+  "deploy tokens",
+  "create Uniswap v3 pool at the Chainlink price",
+  "deploy ML-DSA-44 verifier",
+  "register the sentinel ML-DSA-44 key (fast path)",
+  "register the owner ML-DSA-44 key (fast path)",
+];
+const SHARED_TXS = [
+  "deployUsd",
+  "deployEth",
+  "createPool",
+  "mintEthForPool",
+  "mintUsdForPool",
+  "addLiquidity",
+  "mldsaFactory",
+  "mldsaVerifier",
+  "sentinelRegisterA",
+  "sentinelRegisterT",
+  "ownerRegisterA",
+  "ownerRegisterT",
+];
+
+/**
+ * Archives the current desk so the next `setup` builds a new one. A desk's configuration is frozen once its owner is a
+ * PQGate, so new functions or limits mean a new desk; it reuses the tokens, the pool, the verifier and the registered
+ * keys, and deploys only what is bound to the new account.
+ */
+export function startNewDesk(desk: Desk, log: Log): void {
+  const archived = archiveDesk(desk.network);
+  if (!archived) {
+    log("no desk to archive; setup starts from scratch");
+    return;
+  }
+  const { state } = archived;
+  const next: SetupState = { txs: {}, steps: {}, tokens: state.tokens, pool: state.pool, mldsa: state.mldsa };
+  for (const name of SHARED_STEPS) if (state.steps[name]) next.steps[name] = true;
+  for (const key of SHARED_TXS) if (state.txs[key]) next.txs[key] = state.txs[key];
+  saveState(desk.network, next);
+  log(`archived desk ${archived.account}; the new desk reuses its tokens, pool and ML-DSA-44 verifier`);
 }
 
 /**

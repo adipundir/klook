@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   createPublicClient,
@@ -145,6 +145,21 @@ export function writeDeployment(deployment: Deployment): void {
     if (isV1) writeFileSync(deploymentFile(deployment.network, "-v1"), JSON.stringify(previous, null, 2) + "\n");
   }
   writeFileSync(file, JSON.stringify(deployment, null, 2) + "\n");
+}
+
+/**
+ * Moves the current desk's deployment and setup state aside, suffixed with its account, so `setup` builds a new desk.
+ * Returns the archived state for the caller to carry over what the new desk can share. Null when there is no desk.
+ */
+export function archiveDesk(network: NetworkConfig): { account: Address; state: SetupState } | null {
+  const deployment = findDeployment(network);
+  if (!deployment) return null;
+  const suffix = `-${deployment.account.slice(0, 10).toLowerCase()}`;
+  writeFileSync(deploymentFile(network.name, suffix), JSON.stringify(deployment, null, 2) + "\n");
+  const state = loadState(network);
+  const stateFile = statePath(network);
+  if (existsSync(stateFile)) renameSync(stateFile, deskPath(".desk", `state-${network.name}-v2${suffix}.json`));
+  return { account: deployment.account, state };
 }
 
 export function explorerTx(network: NetworkConfig, hash: Hex): string {
