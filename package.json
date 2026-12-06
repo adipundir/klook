@@ -1,0 +1,38 @@
+{
+  "name": "klook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "desk": "tsx scripts/desk.ts",
+    "contracts:build": "cd contracts && forge build",
+    "contracts:test": "cd contracts && forge test",
+    "cli:build": "npm run contracts:build && node cli/build.mjs",
+    "fork": "anvil --fork-url https://sepolia.base.org --chain-id 84532 --port 8545 --compute-units-per-second 300 --retries 10 --fork-retry-backoff 1000"
+  },
+  "dependencies": {
+    "@bloxchain/contracts": "2.0.0",
+    "@bloxchain/sdk": "2.0.2",
+    "@noble/post-quantum": "0.7.1",
+    "next": "16.5.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "viem": "2.58.10"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "4.3.3",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^10",
+    "esbuild": "0.28.2",
+    "eslint-config-next": "16.5.0",
+    "tailwindcss": "4.3.3",
+    "tsx": "4.23.15",
+    "typescript": "^5"
+  }
+}
