@@ -9,7 +9,16 @@ import {
   txStatusName,
 } from "@bloxchain/sdk";
 import official from "@bloxchain/contracts/official-deployed-addresses.json" with { type: "json" };
-import { decodeAbiParameters, erc20Abi, getAddress, isAddress, parseAbiParameters, type Address, type Hex } from "viem";
+import {
+  decodeAbiParameters,
+  erc20Abi,
+  getAddress,
+  isAddress,
+  parseAbiParameters,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
 import { pqGateAbi, tradeGuardAbi } from "./abis";
 import { createClients } from "./chain";
 import { resolveNetwork, type Deployment, type NetworkConfig } from "./deployments";
@@ -48,12 +57,21 @@ export interface TradeRecord {
   releaseTime: bigint;
 }
 
+/** A protected role holder and whether it is a PQGate (acts only with an ML-DSA-44 signature verified on-chain). */
+export interface RoleHolder {
+  address: Address;
+  pqGate: boolean;
+  /** ML-DSA-44 signatures the gate has accepted; null for an EOA or another contract. */
+  pqSubmissions: bigint | null;
+}
+
 export interface DeskView {
   account: Address;
-  owner: Address;
+  owner: RoleHolder;
+  recovery: RoleHolder;
   /** Null when the account is a Bloxchain account but not a klook desk (no TradeGuard whitelisted). */
   tradeGuard: Address | null;
-  broadcasters: { address: Address; pqGate: boolean; pqSubmissions: bigint | null }[];
+  broadcasters: RoleHolder[];
   timeLockSec: bigint;
   limits: {
     routineCapUsd8: bigint;
@@ -89,9 +107,12 @@ async function knownDesks(network: NetworkConfig): Promise<Map<string, Address>>
   }
   for (const file of files) {
     try {
-      const dep = JSON.parse(await readFile(path.join(dir, file), "utf8")) as Deployment;
+      // v1 and v2 files name their actors differently; every actor address finds the desk.
+      const dep = JSON.parse(await readFile(path.join(dir, file), "utf8")) as Pick<Deployment, "chainId" | "network" | "account"> & {
+        actors: Record<string, Address>;
+      };
       if (dep.chainId !== network.chainId || dep.network !== network.name) continue;
-      for (const actor of [dep.actors.owner, dep.actors.agent, dep.account]) byActor.set(actor.toLowerCase(), dep.account);
+      for (const actor of [...Object.values(dep.actors), dep.account]) byActor.set(actor.toLowerCase(), dep.account);
     } catch {
       // A malformed file is skipped; it only feeds discovery.
     }
@@ -119,18 +140,30 @@ async function accountsOfWallet(network: NetworkConfig, wallet: Address): Promis
   return found;
 }
 
+/** Whether `address` is a PQGate, and how many ML-DSA-44 signatures it has accepted. */
+async function roleHolder(publicClient: PublicClient, address: Address): Promise<RoleHolder> {
+  try {
+    await publicClient.readContract({ address, abi: pqGateAbi, functionName: "publicKeyHash" });
+    const nonce = await publicClient.readContract({ address, abi: pqGateAbi, functionName: "nonce" });
+    return { address, pqGate: true, pqSubmissions: nonce };
+  } catch {
+    return { address, pqGate: false, pqSubmissions: null };
+  }
+}
+
 async function readDesk(network: NetworkConfig, account: Address): Promise<DeskView> {
   const errors: string[] = [];
   const bare = createClients(network, account);
-  const owner = await new SecureOwnable(bare.publicClient, undefined, account, bare.chain).owner();
+  const ownerAddress = await new SecureOwnable(bare.publicClient, undefined, account, bare.chain).owner();
   // Registry views are permissioned: read as the owner.
-  const { publicClient, readerClient, chain } = createClients(network, owner);
-  const gc = new GuardController(publicClient, readerClient, account, chain, owner);
+  const { publicClient, readerClient, chain } = createClients(network, ownerAddress);
+  const gc = new GuardController(publicClient, readerClient, account, chain, ownerAddress);
 
-  const [broadcasterAddresses, timeLockSec, history] = await Promise.all([
+  const [broadcasterAddresses, recoveryAddress, timeLockSec, history] = await Promise.all([
     gc.getBroadcasters(),
+    gc.getRecovery(),
     gc.getTimeLockPeriodSec(),
-    gc.getTransactionHistory(1n, 2n ** 64n, owner).catch((error: unknown) => {
+    gc.getTransactionHistory(1n, 2n ** 64n, ownerAddress).catch((error: unknown) => {
       errors.push(`history: ${errorMessage(error)}`);
       return [];
     }),
@@ -138,21 +171,13 @@ async function readDesk(network: NetworkConfig, account: Address): Promise<DeskV
 
   let tradeGuard: Address | null = null;
   try {
-    tradeGuard = (await gc.getFunctionWhitelistTargets(selectorOf("swap"), owner))[0] ?? null;
+    tradeGuard = (await gc.getFunctionWhitelistTargets(selectorOf("swap"), ownerAddress))[0] ?? null;
   } catch {
     tradeGuard = null; // swap selector not registered: a Bloxchain account, not a klook desk
   }
 
-  const broadcasters = await Promise.all(
-    broadcasterAddresses.map(async (address) => {
-      try {
-        await publicClient.readContract({ address, abi: pqGateAbi, functionName: "publicKeyHash" });
-        const nonce = await publicClient.readContract({ address, abi: pqGateAbi, functionName: "nonce" });
-        return { address, pqGate: true, pqSubmissions: nonce };
-      } catch {
-        return { address, pqGate: false, pqSubmissions: null };
-      }
-    }),
+  const [owner, recovery, ...broadcasters] = await Promise.all(
+    [ownerAddress, recoveryAddress, ...broadcasterAddresses].map((address) => roleHolder(publicClient, address)),
   );
 
   let limits: DeskView["limits"] = null;
@@ -215,7 +240,7 @@ async function readDesk(network: NetworkConfig, account: Address): Promise<DeskV
   }
   trades.sort((a, b) => (a.txId > b.txId ? -1 : 1));
 
-  return { account, owner, tradeGuard, broadcasters, timeLockSec, limits, holdings, trades, errors };
+  return { account, owner, recovery, tradeGuard, broadcasters, timeLockSec, limits, holdings, trades, errors };
 }
 
 /**

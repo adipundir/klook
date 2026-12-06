@@ -3,7 +3,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import type { NetworkConfig } from "@/lib/deployments";
 import { ago, duration, shortHex, tokenAmount, usd8, utc } from "@/lib/format";
-import { lookupDesks, type DeskView, type TokenHolding, type TradeRecord } from "@/lib/lookup";
+import { lookupDesks, type DeskView, type RoleHolder, type TokenHolding, type TradeRecord } from "@/lib/lookup";
 import { ArrowUpRightIcon, SwapIcon } from "../_components/art";
 import { Chip, ExtLink, Skeleton, pillSmall, type Tone } from "../_components/ui";
 
@@ -59,30 +59,44 @@ function Panel({ title, aside, children }: { title: string; aside?: ReactNode; c
   );
 }
 
+function RoleTerm({ label, holders, network }: { label: string; holders: RoleHolder[]; network: NetworkConfig }) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <dt>{label}</dt>
+      {holders.map((h) => (
+        <dd key={h.address} className="flex items-center gap-1.5">
+          <ExtLink href={`${network.explorer}/address/${h.address}`} className="font-mono text-body hover:underline">
+            {shortHex(h.address)}
+          </ExtLink>
+          <Chip tone={h.pqGate ? "pq" : "muted"} title={h.pqGate ? `PQGate · ${h.pqSubmissions} ML-DSA-44 signatures accepted` : undefined}>
+            {h.pqGate ? "ML-DSA-44" : "ECDSA"}
+          </Chip>
+        </dd>
+      ))}
+    </div>
+  );
+}
+
 function Desk({ desk, network, now }: { desk: DeskView; network: NetworkConfig; now: bigint }) {
   const accountUrl = `${network.explorer}/address/${desk.account}`;
-  const gates = desk.broadcasters.filter((b) => b.pqGate);
+  const holders = [desk.owner, desk.recovery, ...desk.broadcasters];
+  const pq = holders.every((h) => h.pqGate) ? "Post-quantum" : holders.some((h) => h.pqGate) ? "Partly post-quantum" : null;
   return (
     <article aria-label={`Desk ${desk.account}`} className="space-y-6">
       <header className="flex flex-col gap-5 rounded-xl bg-cream p-6 md:flex-row md:items-center md:justify-between">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             {desk.tradeGuard ? <Chip tone="good">klook desk</Chip> : <Chip>Not a klook desk</Chip>}
-            {gates.map((gate) => (
-              <Chip key={gate.address} tone="pq" title={`PQGate ${gate.address}`}>
-                Post-quantum{gate.pqSubmissions !== null ? ` · ${gate.pqSubmissions}` : ""}
-              </Chip>
-            ))}
+            {pq ? <Chip tone="pq">{pq}</Chip> : null}
           </div>
           <ExtLink href={accountUrl} className="mt-3 block break-all font-mono text-[17px] font-medium text-ink hover:underline">
             {desk.account}
           </ExtLink>
-          <p className="mt-1 text-[14px] text-mute">
-            Owner{" "}
-            <ExtLink href={`${network.explorer}/address/${desk.owner}`} className="font-mono hover:underline">
-              {shortHex(desk.owner)}
-            </ExtLink>
-          </p>
+          <dl className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-[14px] text-mute">
+            <RoleTerm label="Owner" holders={[desk.owner]} network={network} />
+            <RoleTerm label="Recovery" holders={[desk.recovery]} network={network} />
+            <RoleTerm label="Broadcasters" holders={desk.broadcasters} network={network} />
+          </dl>
         </div>
         <div className="flex shrink-0 gap-2">
           <ExtLink href={`https://bloxchain.app/workspace/${network.chainId}/${desk.account}`} className={`${pillSmall} bg-white text-coal hover:bg-sand`}>
