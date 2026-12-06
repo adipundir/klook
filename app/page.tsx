@@ -324,7 +324,7 @@ function Install() {
           Then tell Claude: <span className="text-ink">&ldquo;set up my klook desk&rdquo;</span>.
         </p>
       </div>
-      <div className="mx-auto mt-10 max-w-[560px]">
+      <div className="mx-auto mt-10 max-w-[760px]">
         <CopyBlock lines={["claude plugin install klook-desk --marketplace adipundir/klook"]} />
         <p className="mt-4 text-center text-[14px] text-mute">
           Needs Claude Code and Node 22. No package to install.{" "}
