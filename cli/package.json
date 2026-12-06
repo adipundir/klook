@@ -1,0 +1,40 @@
+{
+  "name": "klook-desk",
+  "version": "0.1.0",
+  "description": "An autonomous trading agent for your own Claude, held to on-chain limits: Bloxchain governed account, Uniswap v3, post-quantum co-signature. Base Sepolia testnet.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "klook-desk": "dist/klook-desk.mjs"
+  },
+  "files": [
+    "dist",
+    "artifacts",
+    "skill"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adipundir/klook.git",
+    "directory": "cli"
+  },
+  "homepage": "https://github.com/adipundir/klook#readme",
+  "keywords": [
+    "claude",
+    "claude-skill",
+    "agent",
+    "trading",
+    "bloxchain",
+    "uniswap",
+    "post-quantum",
+    "base-sepolia"
+  ],
+  "dependencies": {
+    "@bloxchain/contracts": "2.0.0",
+    "@bloxchain/sdk": "2.0.2",
+    "@noble/post-quantum": "0.7.1",
+    "viem": "2.58.10"
+  }
+}
