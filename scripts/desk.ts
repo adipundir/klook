@@ -330,7 +330,12 @@ options: --network base-sepolia | base-sepolia-fork`);
     case "attack": {
       const which = positional[0] ?? "all";
       if (which !== "all" && !isAttack(which)) throw new Error(`unknown attack "${which}" (${ATTACKS.join(", ")}, all)`);
-      const attacks = which === "all" ? ATTACKS : [which];
+      // bad-route needs TradeGuard's routed path; desks set up before it run the other six.
+      const routed = await routedSupported(desk, dep);
+      const attacks = which === "all" ? ATTACKS.filter((attack) => attack !== "bad-route" || routed) : [which];
+      if (which === "all" && !routed) {
+        console.log(`bad-route skipped: this desk's TradeGuard predates routed swaps (\`${deskCommand("setup --new")}\` builds a desk that has them)`);
+      }
       const attacker = (flags.to && isAddress(flags.to) ? flags.to : "0x000000000000000000000000000000000000dEaD") as Address;
       for (const attack of attacks) {
         const result = await runAttack(desk, dep, attack, attacker);
